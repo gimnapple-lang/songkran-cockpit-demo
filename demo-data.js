@@ -1,0 +1,418 @@
+window.SongkranMockData = {
+  "festival": {
+    "id": "songkran",
+    "market": "TH",
+    "localDate": "2026-04-13",
+    "trialDates": ["2026-04-13","2026-04-14","2026-04-15"],
+    "dateLabel": "4月13日 · 宋干节",
+    "time": "09:41",
+    "stageTime": {
+      "departure": "09:41",
+      "outbound": "10:38",
+      "return": "17:30"
+    },
+    "city": "清迈",
+    "greeting": "宋干节快乐",
+    "trip": "清迈家庭出游",
+    "title": "宋干节",
+    "welcomeAudio": "assets/welcome.m4a",
+    "subtitle": "泼水节 · 泰国传统新年",
+    "blessing": "值此宋干佳节，愿清凉圣水洗去尘劳，\n愿吉祥与喜悦，伴您一路顺遂前行。",
+    "customs": "泼水祈福、浴佛礼敬、向长辈洒水祝福、堆沙塔",
+    "companion": {
+      "title": "万佛节",
+      "date": "泰历三月十五",
+      "blessing": "愿您内心安宁，所行皆顺遂，祝您节日吉祥"
+    },
+    "demoShortcuts": [
+      {"label": "我想了解宋干节的民俗", "answer": "宋干节，人们会为佛像沐浴，向长辈手上轻洒清水，送上新年祝福。"},
+      {"label": "导航去附近的泼水节活动", "caseId": "activity"},
+      {"label": "宋干节有什么传统美食", "answer": "可以尝尝泰式凉饭，米饭浸在茉莉花香的凉水里，配上几碟小菜。"}
+    ],
+    "shortcuts": [
+      {"label": "查一下前方路况", "caseId": "traffic"},
+      {"label": "去最近开放的宋干节活动", "caseId": "activity"},
+      {"label": "播放节日音乐", "caseId": "music"}
+    ]
+  },
+  "timing": {
+    "adviceMs": 25000,
+    "observationMs": 120000,
+    "voiceConfidence": 0.5,
+    "maxCandidates": 32,
+    "highlightPeriodMs": 3200,
+    "dialogueQuietMs": 1250,
+    "dialogueTopicMs": 16000,
+    "dialogueMaxTurns": 6
+  },
+  "cockpit": {
+    "outsideTemp": 32,
+    "movingSpeed": 29,
+    "referenceLimit": 60,
+    "cabinTemp": 26.5,
+    "mediaVolume": 62,
+    "vehicles": [
+      {"position": 0.18, "lane": -0.113, "palette": "mist"},
+      {"position": 0.3, "lane": 0.355, "palette": "amber"},
+      {"position": 0.43, "lane": -0.33, "palette": "mist"},
+      {"position": 0.63, "lane": 0.125, "palette": "ice", "primary": true},
+      {"position": 0.68, "lane": 0.29, "palette": "amber", "wideOnly": true}
+    ]
+  },
+  "trial": {
+    "eligible": true,
+    "models": ["HMI Demo"]
+  },
+  "vehicleModel": "HMI Demo",
+  "softwareVersion": "demo-1.1",
+  "trialGroup": "scripted",
+  "defaults": {
+    "caseId": "dialogue-restaurant",
+    "albumProfile": "full"
+  },
+  "dialogueExamples": [
+    ["1 有点饿了。\n2 那我们去哪吃？最好好停车。", {"intent": "找餐厅", "selection": [1, 2]}],
+    ["1 有点饿了。\n2 算了，到家再吃。", {"intent": "等待", "selection": [2]}],
+    ["1 要不找点吃的？\n2 行啊，哪家近？", {"intent": "找餐厅", "selection": [1, 2]}]
+  ],
+  "navigation": {
+    "taskId": "nav-01",
+    "original": "route-old-town",
+    "target": "清迈古城",
+    "road": "古城外环",
+    "alternateRoad": "北门备选路线",
+    "guidance": {
+      "original": {
+        "distanceM": 300, "road": "古城外环", "turn": "right", "nextDistanceM": 300,
+        "distance": 5800, "duration": 1500,
+        "traffic": [["green",48], ["yellow",12], ["red",18], ["green",10], ["gray",12]]
+      },
+      "alternate": {
+        "distanceM": 450, "road": "北门备选路线", "turn": "left",
+        "distance": 6400, "duration": 1020,
+        "traffic": [["green",58], ["yellow",12], ["green",18], ["gray",12]]
+      }
+    },
+    "onlineRouteOrigin": [98.9997,18.7842]
+  },
+  "tools": {
+    "traffic": {
+      "type": "traffic",
+      "status": "ok",
+      "target": "segment-east-wall",
+      "name": "古城东侧",
+      "direction": "往古城方向",
+      "observed_at": "09:41",
+      "detail": "当前路段拥堵，预计多用 12 分钟",
+      "prompt": "要查一下前方路况吗？",
+      "voice": "traffic",
+      "resultVoice": "traffic-result"
+    },
+    "reroute": {
+      "type": "reroute",
+      "status": "ok",
+      "original": "route-old-town",
+      "target": "route-north-gate",
+      "distinctSegment": "segment-north-gate",
+      "taskId": "nav-01",
+      "name": "北门绕行",
+      "detail": "预计节省 8 分钟 · 6.4 公里",
+      "prompt": "前方拥堵。北门有一条备选路线，要换吗？",
+      "voice": "reroute",
+      "resultVoice": "route-result"
+    },
+    "ambiguous": {
+      "type": "place",
+      "status": "ambiguous",
+      "prompt": "你指的是餐厅还是宋干节活动地点？",
+      "voice": "clearup",
+      "choices": ["restaurant", "activity"]
+    },
+    "stale": {
+      "type": "traffic",
+      "status": "stale",
+      "reason": "expired"
+    },
+    "empty": {
+      "type": "place",
+      "status": "no_result",
+      "reason": "no_result"
+    }
+  },
+  "cases": [
+    {
+      "id": "dialogue-restaurant",
+      "label": "两个人闲聊 · 商量去哪吃",
+      "turns": [
+        {"speaker": "乘员甲", "text": "有点饿了。"},
+        {"speaker": "乘员乙", "text": "好呀，那我们去哪吃？最好好停车。"}
+      ]
+    },
+    {
+      "id": "dialogue-cancel",
+      "label": "两个人闲聊 · 决定回家吃",
+      "turns": [
+        {"speaker": "乘员甲", "text": "有点饿了，要不要找个地方吃饭？"},
+        {"speaker": "乘员乙", "text": "算了，到家再吃。"}
+      ]
+    },
+    {
+      "id": "reroute",
+      "label": "前方拥堵，建议改道",
+      "text": "前面怎么这么堵，有没有别的路？",
+      "intent": "implicit",
+      "service": "reroute"
+    },
+    {
+      "id": "traffic",
+      "label": "查一段路况",
+      "text": "不知道前面哪一段开始堵。",
+      "intent": "implicit",
+      "service": "traffic"
+    },
+    {
+      "id": "music",
+      "label": "想听点轻松的",
+      "text": "来点轻松的音乐，不要歌词。",
+      "intent": "implicit",
+      "service": "music"
+    },
+    {
+      "id": "restaurant",
+      "label": "找一家附近餐厅",
+      "text": "肚子饿了，附近有地方吃饭吗？",
+      "intent": "implicit",
+      "service": "restaurant"
+    },
+    {
+      "id": "activity",
+      "label": "去宋干节活动",
+      "text": "现在去最近的宋干节活动。",
+      "intent": "implicit",
+      "service": "activity"
+    },
+    {
+      "id": "catalog-family-parking",
+      "label": "补充条件：带孩子、有停车位",
+      "text": "带孩子，得有停车位。",
+      "catalogExample": true
+    },
+    {
+      "id": "catalog-switch-water",
+      "label": "换一个：想让孩子玩水",
+      "text": "换一个，想让孩子玩会儿水。",
+      "catalogExample": true
+    },
+    {
+      "id": "catalog-restaurant-fast",
+      "label": "找最快到且能停车的餐厅",
+      "text": "找一家现在就能去、有停车位、最快到的餐厅。",
+      "catalogExample": true
+    },
+    {
+      "id": "catalog-festival-music",
+      "label": "换个热闹的宋干节歌单",
+      "text": "换个热闹点的，有宋干节气氛的。",
+      "catalogExample": true
+    },
+    {
+      "id": "ambiguous",
+      "label": "地点不明，需要澄清",
+      "text": "去刚才说的那个地方吧。",
+      "intent": "implicit",
+      "service": "ambiguous"
+    },
+    {
+      "id": "chitchat",
+      "label": "闲聊，不介入",
+      "text": "昨天那条路也太堵了。",
+      "intent": "chit_chat"
+    },
+    {
+      "id": "uncertain",
+      "label": "指代不清，保持安静",
+      "text": "就那个吧。",
+      "intent": "insufficient_evidence"
+    },
+    {
+      "id": "stale",
+      "label": "路况已过期，不介入",
+      "text": "不知前面还堵不堵。",
+      "intent": "implicit",
+      "service": "stale"
+    },
+    {
+      "id": "empty",
+      "label": "主动查询无结果",
+      "text": "导航去一家附近餐厅。",
+      "intent": "explicit",
+      "service": "empty"
+    },
+    {
+      "id": "activation-fail",
+      "label": "确认后切换失败",
+      "text": "前方有别的路可以走吗？",
+      "intent": "implicit",
+      "service": "reroute",
+      "fail": true
+    }
+  ],
+  "catalog": {
+    "defaultQueries": {
+      "restaurant": "找附近的餐厅",
+      "activity": "找附近的活动地点",
+      "music": "想听点音乐"
+    },
+    "restaurantTagAliases": {
+      "河景": ["能看河", "可以看河", "看得到河", "看得见河", "能看到河", "能看见河", "河边有景", "河边餐厅", "河边的餐厅"],
+      "泰北家常菜": ["泰北菜", "泰北家常口味"],
+      "泰北面食": ["泰北面", "泰北粉面", "泰北面条"],
+      "家庭简餐": ["家庭餐", "适合全家吃简餐"],
+      "泰式简餐": ["泰国简餐", "简餐泰餐"],
+      "儿童餐": ["小孩餐", "孩子餐", "儿童套餐", "小朋友的餐"],
+      "泰式烧烤": ["泰国烧烤", "泰式烤肉"],
+      "露台": ["露台座位", "露台餐位", "有露台", "天台座位"]
+    },
+    "restaurantSpeechVariants": {
+      "能看合": "能看河",
+      "能看和": "能看河",
+      "合景": "河景",
+      "陆台": "露台"
+    },
+    "places": [
+      {"target": "poi-alley-water", "name": "榕树巷泼水街", "category": "activity", "tags": ["泼水", "热闹"], "childFriendly": false, "opensAt": "10:30", "closesAt": "17:00", "parking": "available", "distance": 1200, "duration": 360, "route": [[100, 236], [155, 236], [170, 130], [218, 99]]},
+      {"target": "poi-festival-square", "name": "古城泼水广场", "category": "activity", "tags": ["泼水", "热闹"], "childFriendly": false, "opensAt": "09:00", "closesAt": "18:00", "parking": "unavailable", "distance": 1700, "duration": 840, "route": [[100, 236], [155, 236], [170, 168], [260, 181], [400, 169], [426, 168]]},
+      {"target": "poi-lanna-craft", "name": "兰纳亲子工坊", "category": "activity", "tags": ["亲子", "花环手作", "室内"], "childFriendly": true, "opensAt": "09:00", "closesAt": "16:00", "parking": "available", "distance": 2400, "duration": 480, "route": [[100, 236], [155, 236], [170, 130], [255, 96], [310, 97]]},
+      {"target": "poi-bamboo-courtyard", "name": "竹院祈福庭", "category": "activity", "tags": ["安静", "浴佛祈福", "民俗"], "childFriendly": true, "opensAt": "08:30", "closesAt": "15:00", "parking": "unknown", "distance": 2700, "duration": 600, "route": [[100, 236], [155, 236], [267, 252], [405, 238], [405, 172], [404, 110]]},
+      {"target": "poi-family-lawn", "name": "棕榈亲子草坪", "category": "activity", "tags": ["亲子", "戏水", "户外"], "childFriendly": true, "opensAt": "09:00", "closesAt": "12:30", "parking": "available", "distance": 3000, "duration": 660, "route": [[100, 236], [155, 236], [170, 130], [255, 96], [405, 82], [470, 86]]},
+      {"target": "poi-river-festival", "name": "河岸花灯市集", "category": "activity", "tags": ["花灯", "民俗", "傍晚"], "childFriendly": true, "opensAt": "16:00", "closesAt": "20:00", "parking": "available", "distance": 3500, "duration": 720, "route": [[100, 236], [155, 236], [267, 252], [405, 238], [556, 258], [606, 257]]},
+      {"target": "poi-riverside", "name": "河畔家常菜", "category": "restaurant", "tags": ["泰北家常菜", "河景"], "childFriendly": true, "opensAt": "09:30", "closesAt": "19:30", "parking": "unknown", "distance": 1800, "duration": 480, "route": [[100, 236], [155, 236], [267, 252], [405, 238], [523, 169], [552, 170]]},
+      {"target": "poi-old-town-kitchen", "name": "古城小厨房", "category": "restaurant", "tags": ["泰北面食", "家庭简餐"], "childFriendly": true, "opensAt": "09:00", "closesAt": "20:00", "parking": "available", "distance": 2300, "duration": 420, "route": [[100, 236], [155, 236], [267, 252], [277, 181], [275, 134]]},
+      {"target": "poi-rice-garden", "name": "稻庭食堂", "category": "restaurant", "tags": ["泰式简餐", "儿童餐"], "childFriendly": true, "opensAt": "09:30", "closesAt": "15:00", "parking": "available", "distance": 2700, "duration": 360, "route": [[100, 236], [155, 236], [267, 252], [405, 238], [527, 239], [527, 206]]},
+      {"target": "poi-night-terrace", "name": "夜风露台", "category": "restaurant", "tags": ["泰式烧烤", "露台"], "childFriendly": false, "opensAt": "11:00", "closesAt": "21:30", "parking": "unavailable", "distance": 3100, "duration": 720, "route": [[100, 236], [155, 236], [267, 252], [405, 238], [556, 258], [543, 109], [593, 104]]}
+    ],
+    "sharedAudio": {
+      "id": "audio-demo-local",
+      "track": "assets/music.wav",
+      "label": "共用演示音轨"
+    },
+    "tracks": [
+      {"target": "track-chiangmai-breeze", "name": "清迈晨风", "genre": "轻音乐", "tempo": "slow", "hasLyrics": false, "playable": true, "scenes": ["出发", "放松"]},
+      {"target": "track-flower-window", "name": "花窗小调", "genre": "木琴轻音乐", "tempo": "medium", "hasLyrics": false, "playable": true, "scenes": ["亲子", "出发"]},
+      {"target": "track-splash-drums", "name": "水花鼓点", "genre": "节庆打击乐", "tempo": "fast", "hasLyrics": false, "playable": true, "scenes": ["宋干节", "热闹"]},
+      {"target": "track-garland-parade", "name": "花环巡游", "genre": "节庆流行", "tempo": "fast", "hasLyrics": true, "playable": false, "scenes": ["宋干节", "热闹"]},
+      {"target": "track-elephant-clap", "name": "小象拍手歌", "genre": "儿童歌曲", "tempo": "medium", "hasLyrics": true, "playable": false, "scenes": ["亲子", "小游戏"]},
+      {"target": "track-homeward-breeze", "name": "回程晚风", "genre": "舒缓钢琴", "tempo": "slow", "hasLyrics": false, "playable": true, "scenes": ["回程", "安静"]},
+      {"target": "track-window-stars", "name": "车窗星光", "genre": "氛围轻音乐", "tempo": "slow", "hasLyrics": false, "playable": true, "scenes": ["回程", "安静"]},
+      {"target": "track-riverside-beats", "name": "河岸慢拍", "genre": "原声吉他", "tempo": "medium", "hasLyrics": false, "playable": true, "scenes": ["放松", "巡游"]}
+    ],
+    "playlists": [
+      {"target": "media-holiday-mix", "name": "假日轻松电台", "mood": "relaxed", "tags": ["轻松", "纯音乐", "家庭出游"], "trackIds": ["track-chiangmai-breeze", "track-riverside-beats", "track-flower-window"]},
+      {"target": "playlist-songkran-splash", "name": "宋干节水花派对", "mood": "festive", "tags": ["宋干节", "热闹", "亲子"], "trackIds": ["track-splash-drums", "track-garland-parade", "track-elephant-clap", "track-flower-window"]},
+      {"target": "playlist-homeward", "name": "回程慢慢听", "mood": "calm", "tags": ["回程", "舒缓", "纯音乐"], "trackIds": ["track-homeward-breeze", "track-window-stars", "track-riverside-beats"]}
+    ]
+  },
+  "voicePlaybackText": {
+    "welcome": "宋干节快乐，祝您和家人一路平安。",
+    "camera-shot": "照片已拍好",
+    "unavailable": "当前没有可用结果，原车机服务仍可继续使用。",
+    "failed": "当前执行失败，可以重试。"
+  },
+  "assets": {
+    "p1": {
+      "image": "assets/photo-1.webp",
+      "stage": "departure",
+      "time": "09:42",
+      "title": "出发合照",
+      "quote": "一起出发！",
+      "quality": 0.89,
+      "event": "a",
+      "quoteEvent": "a"
+    },
+    "p2": {
+      "image": "assets/photo-2.webp",
+      "stage": "outbound",
+      "time": "10:16",
+      "title": "一路笑声",
+      "quote": "爸爸的鞋还是湿的。",
+      "quality": 0.96,
+      "event": "b",
+      "quoteEvent": "b"
+    },
+    "p3": {
+      "image": "assets/photo-3.webp",
+      "stage": "outbound",
+      "time": "10:38",
+      "title": "窗边的笑容",
+      "quote": "今天玩得真开心。",
+      "quality": 0.87,
+      "event": "c",
+      "quoteEvent": "other-event"
+    },
+    "p4": {
+      "image": "assets/photo-4.webp",
+      "stage": "return",
+      "time": "17:27",
+      "title": "回程留影",
+      "quote": "今天太好玩了！",
+      "quality": 0.94,
+      "event": "d",
+      "quoteEvent": "d"
+    },
+    "p5": {
+      "image": "assets/alternate-1.webp",
+      "stage": "return",
+      "time": "17:29",
+      "title": "回程备选",
+      "quality": 0.81,
+      "event": "e",
+      "quoteEvent": null
+    }
+  },
+  "albumMinQuality": 0.75,
+  "albumProfiles": {
+    "full": ["p1","p2","p3","p4","p5"],
+    "sparse": ["p2","p4"],
+    "empty": []
+  },
+  "map": {
+    "roads": [
+      [[0, 102], [150, 88], [262, 96], [402, 82], [638, 99]],
+      [[0, 194], [170, 168], [258, 181], [400, 169], [555, 190], [640, 177]],
+      [[0, 267], [155, 236], [265, 252], [406, 238], [640, 257]],
+      [[38, 0], [55, 55], [86, 113], [99, 166], [103, 324]],
+      [[182, 0], [171, 60], [170, 130], [155, 236], [159, 324]],
+      [[277, 0], [270, 106], [258, 181], [265, 252], [272, 324]],
+      [[403, 0], [405, 100], [400, 169], [406, 238], [411, 324]],
+      [[527, 0], [516, 95], [523, 169], [555, 190], [582, 324]],
+      [[0, 42], [90, 24], [170, 50], [278, 42], [405, 48], [516, 37], [640, 50]]
+    ],
+    "water": [
+      [549, 0],
+      [546, 33],
+      [578, 80],
+      [587, 130],
+      [569, 173],
+      [576, 219],
+      [599, 268],
+      [592, 324]
+    ],
+    "primary": [
+      [100, 236],
+      [153, 236],
+      [167, 171],
+      [258, 181],
+      [401, 169],
+      [405, 100]
+    ],
+    "alternate": [
+      [100, 236],
+      [153, 236],
+      [169, 137],
+      [171, 60],
+      [275, 46],
+      [405, 48],
+      [405, 100]
+    ]
+  }
+};

@@ -1,0 +1,2510 @@
+"use strict";
+
+const data = window.SongkranData;
+const app = document.querySelector("#app");
+const startup = document.querySelector("#startup-home");
+const cockpitViewport = document.querySelector(".cockpit-viewport");
+const cockpitFrame = document.querySelector(".cockpit-frame");
+const voice = document.querySelector("#voice");
+const player = document.querySelector("#player");
+const query = new URLSearchParams(location.search);
+const acceptance = query.get("mode") === "acceptance";
+const albumDemo = !acceptance && query.get("album") === "sample";
+const storageKey = "songkran-demo-album-v1" + (albumDemo ? "-sample" : "");
+const festivalShortcuts = acceptance ? data.festival.shortcuts : data.festival.demoShortcuts;
+const multiTurn = query.get("intent") !== "single";
+const testTools = query.get("tools") === "1";
+const stageNames = { departure: "出发", outbound: "途中", return: "回程" };
+const vehicleNames = { parked: "驻车", driving: "行车", unknown: "车况未知" };
+const purposeLabels = { help: "主动帮助", album: "家庭相册" };
+const stateLabels = { off: "未开启", on: "已开启", paused: "已暂停", revoked: "已撤回", ended: "已结束" };
+const outputs = { pending: "等待执行", adopted: "已采纳", cancelled: "已取消", failed: "执行失败", not_executed: "未执行", unverifiable: "无法验证" };
+const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, ch => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[ch]);
+const e = escapeHtml;
+
+function readAlbum() {
+  try {
+    const value = JSON.parse(localStorage.getItem(storageKey) || "null");
+    if (!Array.isArray(value?.slots)) return null;
+    for (const slot of value.slots) {
+      if (slot.caption_state === "matched_quote" && /[\u0E00-\u0E7F]/.test(slot.caption)) {
+        slot.caption = data.assets[slot.id]?.quote || "";
+      }
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function initialState(greeted = false) {
+  return {
+    sessionId: "demo-" + (crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(3)), n => n.toString(36)).join("-")),
+    page: "home", albumReturnPage: "home", frameIndex: null, modal: "", vehicle: "parked", stage: "departure",
+    sound: true, priority: "free", network: true, greeted, companionDismissed: false,
+    cabinTemp: data.cockpit.cabinTemp, mediaVolume: data.cockpit.mediaVolume,
+    market: query.get("market") ?? data.festival.market,
+    trialEligible: query.has("eligible") ? query.get("eligible") === "1" : data.trial.eligible,
+    localDate: query.get("date") ?? data.festival.localDate, albumWindow: null,
+    serviceProvider: songkranServices.available && query.get("services") === "live" && !acceptance ? "live" : "sample",
+    purpose: { help: acceptance ? "off" : "on", album: acceptance ? "off" : "on" }, purposeRevision: { help: 0, album: 0 },
+    activeRoute: data.navigation.original, navTask: data.navigation.taskId, place: null, routeOverview: false,
+    selectedCase: data.defaults.caseId, profile: data.defaults.albumProfile, capture: new Set(), draft: null, albumError: "",
+    saved: readAlbum(), source: "live", liveFrames: new Map(), livePhoto: null,
+    takingPhoto: false, liveSpeech: "", photoSequence: 0, failSave: false, albumEverOpened: false, albumSavedThisTrip: false,
+    events: [], advice: null, counter: 0, seen: new Set(), toast: "", logFilter: "all",
+    currentMoment: null, track: null, voiceCaption: "", requestSequence: 0, albumView: "preview",
+    cabinTopic: null, cabinSequence: 0, cabinReplay: 0, featureClarification: null,
+    routeGeometry: null, livePartial: "", liveListening: false, adviceTimer: null, lastHighlight: null, selectedPhotos: new Set(),
+    explicitVoiceActive: false, explicitVoiceTimer: null, cloudSpeech: false, cloudState: "checking",
+    albumSelectionTouched: false, albumOutput: "", albumExporting: false,
+    photoMode: "调色", grid: false,
+
+  };
+}
+
+let s = initialState();
+let speechToken = 0;
+let toastTimer;
+let captionTimer;
+let speechOutput = null;
+let speakingGenerated = false;
+let replyRequest = null;
+let replyUrl = null;
+const enabled = purpose => s.purpose[purpose] === "on";
+const parked = () => s.vehicle === "parked";
+const audioSafe = () => s.vehicle !== "unknown" && s.priority === "free";
+const canPreview = () => parked() && s.stage === "return" && s.draft?.length > 0 && s.purpose.album !== "revoked";
+
+function photoAsset(id) {
+  return s.liveFrames.get(id) || data.assets[id];
+}
+
+function frameFor(slot) {
+  return slot.photo || photoAsset(slot.id);
+}
+
+const devices = new LiveDevices({
+  changed: () => { captureStage(); refreshDevices(); },
+  heard: (text, info) => handleVoice(text, info),
+  partial: text => {
+    if (/�|([\u4e00-\u9fff])\1{3}/u.test(text)) return;
+    s.livePartial = text;
+    refreshTranscript();
+  },
+  speaking: active => { s.liveListening = active; refreshTranscript(); },
+  singleTurn: () => s.explicitVoiceActive,
+  pauseOutput: output => {
+    if (speechOutput !== output) return;
+    if (output.source === "tts") window.speechSynthesis?.pause();
+    else voice.pause();
+  },
+  resumeOutput: output => {
+    if (!output || speechOutput !== output || !audioSafe() || document.hidden) return;
+    if (output.source === "tts") window.speechSynthesis?.resume();
+    else voice.play().catch(() => finishVoice(output.token));
+  },
+  outputAudio: () => speechOutput?.pending ? null : speechOutput,
+  interrupt: output => {
+    if (speechOutput !== output || !audioSafe()) return false;
+    stopVoice();
+    event("voice_barged_in", { purpose: "help", payload: { playback_source: output.source } });
+    return true;
+  },
+  normalize: text => data.normalizeVoice(text),
+  speechError: code => {
+    const reasons = {
+      speech_auth: "MiniMax 密钥无效或无权限",
+      speech_balance: "MiniMax 可用额度不足",
+      speech_protocol: "转写数据不完整",
+      invalid_audio: "语音片段未被接受",
+      speech_not_configured: "请先配置云端语音",
+      speech_limit: "转写额度不足或请求过快",
+      speech_timeout: "云端转写超时",
+      speech_disconnected: "转写连接已断开",
+    };
+    s.cloudSpeech = false;
+    stopVoice();
+    clearCabinDialogue();
+    stopExplicitVoice();
+    const reason = reasons[code] || "云端转写暂不可用";
+    devices.report("mic", reason);
+    setToast(reason + "，请在设置中重新启用");
+    if (s.modal === "permissions") render();
+  },
+  context: () => ({ session: s, helpRevision: s.purposeRevision.help, advice: s.advice, revision: s.advice?.revision,
+    delivered: s.advice?.delivered, navTask: s.navTask }),
+  gesture: () => takeLivePhoto(true, "gesture"),
+  frameObserved: () => detectVisualHighlight(),
+  canListen: () => s.cloudSpeech && (enabled("help") || s.explicitVoiceActive) && audioSafe() && !document.hidden,
+});
+
+function syncDevices(retry = false) {
+  devices.sync({ mic: s.cloudSpeech && (enabled("help") || s.explicitVoiceActive) && s.vehicle !== "unknown",
+    camera: enabled("album") && s.source === "live" && s.vehicle !== "unknown" }, retry);
+}
+
+function stopExplicitVoice() {
+  clearTimeout(s.explicitVoiceTimer);
+  if (!enabled("help")) s.cloudSpeech = false;
+  s.explicitVoiceActive = false;
+  syncDevices();
+}
+
+function event(name, fields = {}) {
+  const payload = {
+    event_id: s.sessionId + "-e" + (s.events.length + 1),
+    event_name: name, session_id: s.sessionId, festival_local_date: s.localDate,
+    occurred_at: new Date().toISOString(), vehicle_state: s.vehicle,
+    trial_group: data.trialGroup, vehicle_model: data.vehicleModel, software_version: data.softwareVersion,
+    ...fields,
+  };
+  s.events.push(payload);
+}
+
+function adviceEvent(name, a, payload) {
+  event(name, { advice_id: a.id, metric_service_type: a.tool.type, payload: { ...payload, source: a.tool.provider || "sample" } });
+}
+
+function setToast(message) {
+  s.toast = message;
+  refreshTranscript();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { s.toast = ""; refreshTranscript(); }, 3600);
+}
+
+function refreshVolume() {
+  const volume = s.mediaVolume / 100;
+  player.volume = speechOutput ? Math.min(volume, .22) : volume;
+}
+
+function finishVoice(token) {
+  if (token !== speechToken) return;
+  if (replyUrl) {
+    URL.revokeObjectURL(replyUrl);
+    replyUrl = null;
+  }
+  speechOutput = null;
+  speakingGenerated = false;
+  refreshVolume();
+  refreshTranscript();
+  if (s.advice?.item.dialogue && document.querySelector(".compact-advice")) markDialogueDelivered(s.advice, "ui");
+}
+
+function speak(asset, transcript) {
+  if (!asset || !s.sound || !audioSafe()) return;
+  stopVoice();
+  const token = speechToken;
+  const filename = asset.split("/").at(-1).replace(/\.m4a$/, "");
+  speechOutput = { token, source: "recorded", text: transcript || data.voicePlaybackText[filename] || "" };
+  refreshTranscript();
+  voice.src = asset.includes("/") ? asset : "assets/" + asset + ".m4a";
+  refreshVolume();
+  const restore = () => finishVoice(token);
+  voice.onended = restore;
+  voice.onerror = restore;
+  voice.play().catch(restore);
+}
+
+function browserReply(message, onStart, token) {
+  if (!window.speechSynthesis) {
+    finishVoice(token);
+    return false;
+  }
+  const utterance = new SpeechSynthesisUtterance(message);
+  utterance.lang = "zh-CN";
+  const chineseVoice = speechSynthesis.getVoices().find(item => /^zh[-_]CN/i.test(item.lang));
+  if (chineseVoice) utterance.voice = chineseVoice;
+  speakingGenerated = true;
+  speechOutput = { token, source: "tts", text: message };
+  refreshTranscript();
+  utterance.onstart = () => { if (token === speechToken) onStart?.(); };
+  utterance.onend = () => finishVoice(token);
+  utterance.onerror = () => finishVoice(token);
+  refreshVolume();
+  speechSynthesis.speak(utterance);
+  return true;
+}
+
+function say(message, onStart) {
+  if (!s.sound || !audioSafe()) return false;
+  stopVoice();
+  const token = speechToken;
+  if (!devices.local || !s.cloudSpeech || !s.network || document.hidden || message.length > 360) {
+    return browserReply(message, onStart, token);
+  }
+  const controller = new AbortController();
+  replyRequest = controller;
+  const pending = { token, source: "minimax", text: message, pending: true };
+  speechOutput = pending;
+  refreshTranscript();
+  const current = () => token === speechToken && s.cloudSpeech && s.sound && audioSafe() && !document.hidden;
+  void (async () => {
+    try {
+      const response = await fetch("/device/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: message }),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]),
+      });
+      if (!response.ok || response.headers.get("Content-Type")?.split(";")[0] !== "audio/mpeg") {
+        throw new Error("tts_unavailable");
+      }
+      const audio = await response.blob();
+      if (!current()) return;
+      // The conversation takes priority if a passenger spoke during synthesis.
+      if (devices.utterance || devices.processing) { finishVoice(token); return; }
+      replyUrl = URL.createObjectURL(audio);
+      voice.src = replyUrl;
+      voice.onended = () => finishVoice(token);
+      voice.onerror = null;
+      await voice.play();
+      if (!current()) return;
+      pending.pending = false;
+      refreshVolume();
+      refreshTranscript();
+      onStart?.();
+    } catch {
+      if (!current() || controller.signal.aborted) return;
+      if (replyUrl) {
+        URL.revokeObjectURL(replyUrl);
+        replyUrl = null;
+      }
+      if (devices.utterance || devices.processing) { finishVoice(token); return; }
+      event("speech_reply_fallback", { purpose: "help", payload: { reason_code: "cloud_reply_unavailable" } });
+      browserReply(message, onStart, token);
+    } finally {
+      if (replyRequest === controller) replyRequest = null;
+    }
+  })();
+  return true;
+}
+
+function stopVoice() {
+  speechToken++;
+  replyRequest?.abort();
+  replyRequest = null;
+  speechOutput = null;
+  if (speakingGenerated) {
+    window.speechSynthesis?.cancel();
+    if (window.speechSynthesis?.paused) window.speechSynthesis.resume();
+  }
+  speakingGenerated = false;
+  voice.pause();
+  voice.onended = voice.onerror = null;
+  if (replyUrl) {
+    URL.revokeObjectURL(replyUrl);
+    replyUrl = null;
+  }
+  refreshVolume();
+  refreshTranscript();
+}
+
+function showGreeting() {
+  if (s.greeted || !audioSafe() || s.trialEligible !== true || s.market !== "TH" || !data.festival.trialDates.includes(s.localDate) || !data.trial.models.includes(data.vehicleModel)) return false;
+  // 演示按页面加载去重。只有验收入口跨刷新保存当天的邀请记录。
+  if (acceptance) {
+    const key = "songkran-invite:" + s.localDate;
+    try {
+      if (localStorage.getItem(key)) { s.greeted = true; return false; }
+      localStorage.setItem(key, "1");
+    } catch { return false; }
+  }
+  s.greeted = true;
+  s.page = "home";
+  s.modal = "festival";
+  event("trial_invite_shown", { payload: { qualifying: true } });
+  speak(data.festival.welcomeAudio);
+  return true;
+}
+
+function dismissGreeting() {
+  if (s.modal !== "festival") return;
+  s.modal = "";
+  event("trial_invite_dismissed");
+  stopVoice();
+}
+
+function answerFestivalQuestion(answer) {
+  s.modal = "";
+  stopVoice();
+  setToast(answer);
+  say(answer);
+}
+
+function captureStage() {
+  if (!enabled("album") || s.vehicle === "unknown") return;
+  if (s.source === "sample" && s.modal === "options") return;
+  if (s.source === "live" && (!devices.cameraReady || s.takingPhoto)) return;
+  const stageKey = s.stage + "/" + s.purposeRevision.album;
+  if (s.albumWindow?.key !== stageKey) closeCaptureWindow("stage_changed");
+  if (s.capture.has(stageKey)) return;
+  s.capture.add(stageKey);
+  s.albumWindow = { key: stageKey, stage: s.stage, revision: s.purposeRevision.album };
+  s.albumEverOpened = true;
+  event("capture_window_opened", { purpose: "album", payload: { stage: s.stage } });
+  if (s.source === "live") {
+    devices.resetFrames();
+    s.lastHighlight = null;
+  } else {
+    const allowed = data.albumProfiles[s.profile].filter(id => data.assets[id]?.stage === s.stage);
+    for (const id of allowed) s.capture.add(id);
+  }
+}
+
+function closeCaptureWindow(reason) {
+  if (!s.albumWindow) return;
+  event("capture_window_closed", { purpose: "album", payload: { stage: s.albumWindow.stage, reason_code: reason } });
+  s.albumWindow = null;
+}
+
+function albumSlot(id) {
+  const asset = photoAsset(id);
+  const matched = asset.quote && asset.event === asset.quoteEvent && asset.quote_clock_id !== "unverified";
+  return { id, caption: matched ? asset.quote : "", caption_state: matched ? "matched_quote" : "no_quote" };
+}
+
+function candidateIds() {
+  return [...s.capture].filter(id => {
+    const asset = photoAsset(id);
+    if (!asset || (asset.session_id && asset.session_id !== s.sessionId)
+        || (asset.purpose && asset.purpose !== "album") || asset.window === "paused") return false;
+    return s.source === "sample" || (asset.session === s.sessionId && asset.purpose === "album");
+  });
+}
+
+function addLiveCandidate(frame, stage, kind, revision) {
+  const id = "live-" + (++s.photoSequence);
+  const asset = { ...frame, stage, time: new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date()), title: stageNames[stage] + (kind === "highlight" ? "高光候选" : "实拍"),
+    event: id, manual: kind !== "highlight", kind, session: s.sessionId, purpose: "album", revision,
+    timestamp: frame.timestamp ?? performance.now(),
+    windowStart: kind === "highlight" ? devices.frames[0]?.timestamp ?? frame.timestamp : frame.timestamp,
+
+  };
+  s.livePhoto = asset;
+  if (asset.manual || asset.quality >= data.albumMinQuality) {
+    if (s.liveFrames.size >= data.timing.maxCandidates) {
+      const replacement = [...s.liveFrames.entries()].find(([key, value]) => !value.manual && !s.draft?.some(slot => slot.id === key));
+      if (!replacement) return false;
+      s.liveFrames.delete(replacement[0]);
+      s.capture.delete(replacement[0]);
+    }
+    s.liveFrames.set(id, asset);
+    s.capture.add(id);
+    event("album_highlight_candidate", { purpose: "album", payload: { stage, source: kind } });
+    if (!s.albumSelectionTouched && !s.albumSavedThisTrip && !s.albumExporting && !(s.page === "album" && s.draft?.length)) s.draft = null;
+    return true;
+  }
+  return false;
+}
+
+async function takeLivePhoto(manual, kind = manual ? "manual" : "highlight", sampledFrame = null) {
+  if (!enabled("album") || s.source !== "live" || !devices.cameraReady || s.vehicle === "unknown") {
+    if (manual) {
+      setToast("相册拍照尚未就绪，请允许访问摄像头。");
+      refreshDevices();
+    }
+    return;
+  }
+  if (s.takingPhoto) return;
+  const active = s;
+  const stage = s.stage;
+  const revision = s.purposeRevision.album;
+  s.takingPhoto = true;
+  try {
+    const frame = sampledFrame || await devices.photo();
+    if (s !== active) return;
+    if (revision !== s.purposeRevision.album || !enabled("album") || s.stage !== stage) {
+      event("album_candidate_discarded", { purpose: "album", payload: { reason_code: "capture_context_changed" } });
+      return;
+    }
+    if (!frame) return;
+    const kept = addLiveCandidate(frame, stage, kind, revision);
+    if (manual && kept) {
+      const caption = "已拍下，回程驻车后可查看";
+      setToast(caption);
+      if (!speechOutput) speak("camera-shot", caption);
+    } else if (manual) setToast("本次候选已满，请先保存或删除候选。");
+  } catch {
+    if (manual && s === active) setToast("取景或拍照失败，请重试。");
+  } finally {
+    active.takingPhoto = false;
+    if (s === active) {
+      compileAlbum();
+      if (s.page === "album") render();
+      else refreshDevices();
+    }
+  }
+}
+
+function detectVisualHighlight() {
+  if (!enabled("album") || s.source !== "live" || s.vehicle === "unknown" || s.takingPhoto || s.albumSavedThisTrip) return;
+  if (s.lastHighlight && performance.now() - s.lastHighlight.timestamp < data.timing.highlightPeriodMs) return;
+  const alreadyKept = [...s.liveFrames.values()].filter(frame => frame.kind === "highlight" && frame.fingerprint).slice(-8);
+  const frame = devices.highlight(s.lastHighlight, data.albumMinQuality, alreadyKept);
+  if (!frame) return;
+  s.lastHighlight = frame;
+  void takeLivePhoto(false, "highlight", frame);
+}
+
+function compileAlbum() {
+  if (["off", "revoked"].includes(s.purpose.album) || s.stage !== "return" || !parked() || s.draft !== null || s.takingPhoto) return;
+  const ranked = candidateIds().sort((a, b) => photoAsset(b).quality - photoAsset(a).quality);
+  const events = new Set();
+  const eligible = ranked.filter(id => {
+    const eventKey = photoAsset(id).event || id;
+    if (events.has(eventKey)) return false;
+    events.add(eventKey);
+    return true;
+  });
+  const firstPerStage = [...new Map(eligible.slice().reverse().map(id => [photoAsset(id).stage, id])).values()];
+  const picked = [...firstPerStage, ...eligible.filter(id => !firstPerStage.includes(id))].slice(0, 4);
+  if (s.source === "live") {
+    const order = [...s.liveFrames.keys()];
+    picked.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  } else picked.sort((a, b) => photoAsset(a).time.localeCompare(photoAsset(b).time));
+  s.draft = picked.map(albumSlot);
+  s.selectedPhotos = new Set(picked);
+  event("album_candidates_ready", { purpose: "album", payload: { candidate_count: eligible.length, ...(eligible.length ? {} : { reason_code: "no_eligible_candidates" }) } });
+}
+
+function togglePhoto(id) {
+  if (!parked() || s.stage !== "return" || !candidateIds().includes(id) || s.albumExporting) return;
+  if (s.selectedPhotos.has(id)) s.selectedPhotos.delete(id);
+  else if (s.selectedPhotos.size < 4) s.selectedPhotos.add(id);
+  else { setToast("四格已选满，先取消一张再换。"); return; }
+  s.albumSelectionTouched = true;
+  s.draft = s.draft.filter(slot => s.selectedPhotos.has(slot.id));
+  if (s.selectedPhotos.has(id)) s.draft.push(albumSlot(id));
+  s.frameIndex = Math.max(0, s.draft.findIndex(slot => slot.id === id));
+  s.photoMode = "调色";
+  s.albumOutput = "";
+}
+
+async function generateFour() {
+  if (!parked() || s.stage !== "return" || s.selectedPhotos.size !== 4 || s.albumExporting || s.purpose.album === "revoked") return;
+  const session = s;
+  const revision = s.purposeRevision.album;
+  const selection = [...s.selectedPhotos];
+  const slots = s.draft.filter(slot => candidateIds().includes(slot.id) && selection.includes(slot.id));
+  if (slots.length !== 4) return;
+  const frames = slots.map(frameFor);
+  s.albumExporting = true;
+  s.albumSelectionTouched = true;
+  render();
+  try {
+    const output = await renderSongkranCollage(slots, frames, { title: "宋干节家庭四格", date: data.festival.dateLabel });
+    if (s !== session || s.purposeRevision.album !== revision || !parked() || !selection.every(id => s.selectedPhotos.has(id))) return;
+    s.draft = slots;
+    s.photoMode = "四格";
+    s.albumOutput = output;
+    event("album_collage_generated", { purpose: "album", payload: { candidate_count: 4, output_type: "photo_grid" } });
+  } catch {
+    if (s === session) setToast("四格生成失败，可重试。候选仍保留。");
+  } finally {
+    session.albumExporting = false;
+    if (s === session) render();
+  }
+}
+
+function finalize(a, outcome, signal) {
+  if (!a || s.advice !== a || (a.outcome && a.outcome !== "pending")) return;
+  a.outcome = outcome;
+  a.signal = signal;
+  const eventName = a.tool.type === "reroute" ? "route_execution_result" : "secondary_service_result";
+  const end = { outcome, signal, ...(a.tool.target && ["pending", "adopted"].includes(outcome) ? { executed_target_ref: a.tool.target } : {}) };
+  if (a.origin === "proactive") adviceEvent(eventName, a, end);
+  else event(eventName, { payload: { ...end, request_origin: "existing_voice", source: a.tool.provider || "sample" } });
+}
+
+function setVehicle(mode) {
+  if (s.vehicle === mode && mode !== "return") return;
+  if (mode === "return") {
+    s.vehicle = "parked";
+    s.stage = "return";
+  } else {
+    s.vehicle = mode;
+    if (mode === "driving" && s.stage === "departure") s.stage = "outbound";
+  }
+  if (!parked()) {
+    if (s.page === "album") s.page = s.albumReturnPage;
+    s.routeOverview = false;
+    s.frameIndex = null;
+    if (s.modal === "festival") stopVoice();
+    if (["festival", "permissions", "delete"].includes(s.modal)) s.modal = "";
+  }
+  if (!audioSafe()) stopVoice();
+  if (s.vehicle === "unknown") {
+    clearCabinDialogue(); s.featureClarification = null;
+    closeCaptureWindow("vehicle_unknown"); stopExplicitVoice();
+  }
+  if (s.vehicle === "unknown" && s.advice && (!s.advice.outcome || s.advice.outcome === "pending")) finalize(s.advice, "unverifiable", "unknown_vehicle");
+  syncDevices();
+  captureStage();
+  compileAlbum();
+}
+
+function updatePurpose(kind, next) {
+  if (!(kind in s.purpose)) return;
+  if (next === "on" && !parked() && s.purpose[kind] !== "paused") return;
+  if (s.purpose[kind] === next) return;
+  s.purpose[kind] = next;
+  s.purposeRevision[kind]++;
+  event("mode_state_changed", { purpose: kind, payload: { processing_state: next } });
+  if (kind === "help" && next !== "on") {
+    s.cloudSpeech = false;
+    clearCabinDialogue();
+    s.featureClarification = null;
+    s.cabinReplay++;
+    stopExplicitVoice();
+    if (s.advice?.outcome === "pending") finalize(s.advice, "unverifiable", "purpose_stopped");
+    else if (!s.advice?.outcome) finalize(s.advice, "cancelled", "purpose_stopped");
+    s.voiceCaption = "";
+    s.livePartial = "";
+    s.liveListening = false;
+    s.liveSpeech = "";
+    stopVoice();
+  }
+  if (kind === "album") {
+    if (next !== "on") closeCaptureWindow("purpose_" + next);
+    if (next === "revoked") {
+      s.capture.clear();
+      s.liveFrames.clear();
+      s.livePhoto = null;
+      s.lastHighlight = null;
+      s.selectedPhotos.clear();
+      s.albumSelectionTouched = false;
+      s.photoMode = "调色";
+      s.albumOutput = "";
+      s.draft = null;
+      s.albumError = "";
+      s.frameIndex = null;
+    }
+    if (next === "on") {
+      captureStage();
+      compileAlbum();
+    }
+  }
+  syncDevices();
+}
+
+function scheduleAdviceExpiry(a, observation = false) {
+  clearTimeout(s.adviceTimer);
+  const deadline = observation ? Date.now() + data.timing.observationMs : a.expiresAt;
+  s.adviceTimer = setTimeout(() => {
+    if (s.advice !== a) return;
+    if (a.outcome === "pending") finalize(a, a.roadObserved ? "not_executed" : "unverifiable", a.roadObserved ? "distinct_segment_not_entered" : "missing_road_match");
+    else if (!a.outcome && !a.pending) {
+      if (a.origin === "proactive") adviceEvent("advice_outcome", a, { action: "no_response", revision: a.revision });
+      suppressClosedDialogue(a);
+      finalize(a, "not_executed", "expired");
+    }
+    else return;
+    s.voiceCaption = a.outcome === "not_executed" ? "建议已结束，未观察到执行。" : "缺少有效路段证据，无法验证驶入。";
+    setToast(s.voiceCaption);
+    render();
+  }, Math.max(0, deadline - Date.now()));
+}
+
+function externalRequest(item) {
+  return item.intent === "explicit";
+}
+
+function clearCabinDialogue() {
+  const topic = s.cabinTopic;
+  if (!topic) return;
+  clearTimeout(topic.timer);
+  topic.request?.abort();
+  topic.turns = [];
+  s.cabinTopic = null;
+}
+
+function scheduleCabinDialogue(topic, delay = data.timing.dialogueQuietMs) {
+  clearTimeout(topic.timer);
+  topic.timer = setTimeout(() => void considerCabinDialogue(topic), Math.min(delay, Math.max(0, topic.expiresAt - Date.now())));
+}
+
+function suppressClosedDialogue(advice) {
+  if (!advice.item.dialogue || !enabled("help")) return;
+  clearCabinDialogue();
+  const topic = { id: advice.item.dialogue, navTask: s.navTask, offered: true, turns: [],
+    expiresAt: Date.now() + data.timing.dialogueTopicMs };
+  s.cabinTopic = topic;
+  scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+}
+
+async function resolveFeatureClarification(accepted) {
+  const pending = s.featureClarification;
+  s.featureClarification = null;
+  if (!pending) return;
+  if (accepted && Date.now() < pending.expiresAt && pending.helpRevision === s.purposeRevision.help &&
+      pending.provider === s.serviceProvider && pending.navTask === s.navTask &&
+      pending.advice === s.advice && pending.revision === s.advice?.revision && audioSafe()) {
+    stopVoice();
+    event("intent_decision", { purpose: "help", payload: { reason_code: "restaurant_feature_clarified" } });
+    await handleVoice(pending.corrected, { explicit: pending.explicit });
+  } else if (!accepted) { clearCabinDialogue(); stopVoice(); }
+  render();
+}
+
+function askRestaurantFeature(hint, explicit) {
+  if (!audioSafe() || (s.featureClarification?.corrected === hint.corrected &&
+      s.featureClarification.expiresAt > Date.now())) return;
+  const prompt = "你是想找有" + hint.tag + "的餐厅吗？可以说「是」或「不用了」。";
+  s.requestSequence++;
+  if (s.cabinTopic) {
+    s.cabinTopic.request?.abort();
+    clearTimeout(s.cabinTopic.timer);
+  }
+  s.featureClarification = { ...hint, prompt, explicit, expiresAt: Date.now() + data.timing.adviceMs,
+    helpRevision: s.purposeRevision.help, provider: s.serviceProvider, navTask: s.navTask,
+    advice: s.advice, revision: s.advice?.revision };
+  const pending = s.featureClarification;
+  setTimeout(() => {
+    if (s.featureClarification !== pending) return;
+    s.featureClarification = null;
+    clearCabinDialogue();
+    render();
+  }, data.timing.adviceMs);
+  event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "restaurant_feature_uncertain" } });
+  say(prompt);
+  render();
+}
+
+function collectCabinTurn(text, info) {
+  let topic = s.cabinTopic;
+  if (topic && Date.now() >= topic.expiresAt) { clearCabinDialogue(); topic = null; }
+  const fromMic = info.origin === "in_cabin";
+  if (topic?.turns.length && topic.fromMic !== fromMic) { clearCabinDialogue(); topic = null; }
+  const cues = CabinDialogue.cues(text);
+  const locationReply = topic?.locationQuestion && /当前位置|就找附近|附近就行|这里附近/.test(text);
+  if (info.overlappedPlayback) return cues.food || !!topic;
+  if (cues.excluded) {
+    if (s.advice?.item.dialogue && !s.advice.outcome) closeAdvice("reject");
+    else if (!topic?.offered) clearCabinDialogue();
+    return cues.food || !!topic;
+  }
+  if (!cues.food && !(topic && (cues.plan || cues.agree || cues.preference || locationReply))) {
+    if (topic && !topic.offered) clearCabinDialogue();
+    return false;
+  }
+  if (topic?.offered || (s.advice?.item.dialogue && !s.advice.outcome)) return true;
+  if (!topic) {
+    topic = { id: ++s.cabinSequence, turns: [], revision: 0, navTask: s.navTask, expiresAt: 0,
+      fromMic };
+    s.cabinTopic = topic;
+  }
+  if (info.utteranceId != null && topic.turns.some(turn => turn.utteranceId === info.utteranceId)) return true;
+  if (locationReply) topic.useNearby = true;
+  else topic.turns.push({ id: ++topic.revision, utteranceId: info.utteranceId, text, cues });
+  topic.turns = topic.turns.slice(-data.timing.dialogueMaxTurns);
+  topic.request?.abort();
+  topic.expiresAt = Date.now() + data.timing.dialogueTopicMs;
+  scheduleCabinDialogue(topic);
+  return true;
+}
+
+async function considerCabinDialogue(topic) {
+  if (s.cabinTopic !== topic || !enabled("help") || topic.navTask !== s.navTask || Date.now() >= topic.expiresAt) {
+    if (s.cabinTopic === topic) clearCabinDialogue();
+    return;
+  }
+  if (topic.offered) { scheduleCabinDialogue(topic, data.timing.dialogueTopicMs); return; }
+  const need = CabinDialogue.structure(topic.turns);
+  if (!need || (topic.locationQuestion && !topic.useNearby)) { scheduleCabinDialogue(topic, data.timing.dialogueTopicMs); return; }
+  if (!audioSafe() || (s.modal && s.modal !== "festival") || document.hidden || speechOutput || s.liveListening || devices.utterance || devices.processing) {
+    scheduleCabinDialogue(topic, 250);
+    return;
+  }
+  const request = new AbortController();
+  topic.request = request;
+  let engine = "local_rules";
+  try {
+    if (topic.fromMic) {
+      if (!s.cloudSpeech || !devices.local || !s.network) return;
+      const result = await fetch("/device/dialogue", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ turns: need.turns.map(turn => ({ id: turn.id,
+          text: CabinDialogue.cues(turn.text).useful.slice(0, 200) })).filter(turn => turn.text) }),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(9000)]),
+      });
+      if (!result.ok) throw new Error("model_unavailable");
+      const parsed = await result.json();
+      if (request.signal.aborted || !s.cloudSpeech || s.cabinTopic !== topic) return;
+      if (parsed.engine !== "minimax" || parsed.intent !== "restaurant_now" ||
+          !Array.isArray(parsed.selection) ||
+          !CabinDialogue.structure(topic.turns.filter(turn => parsed.selection.includes(turn.id)))) {
+        scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+        return;
+      }
+      engine = parsed.engine;
+    }
+  } catch {
+    if (request.signal.aborted) return;
+    event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "dialogue_model_unavailable" } });
+    scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+    return;
+  }
+  if (s.cabinTopic !== topic || request.signal.aborted || !enabled("help") ||
+      topic.navTask !== s.navTask || Date.now() >= topic.expiresAt) return;
+  if (!audioSafe() || (s.modal && s.modal !== "festival") || s.liveListening || devices.utterance || speechOutput) {
+    scheduleCabinDialogue(topic, 250);
+    return;
+  }
+  if (need.near !== "nearby" && !topic.useNearby) {
+    topic.locationQuestion = true;
+    say("当前可以查当前位置附近。要按附近找吗？");
+    if (parked()) setToast("当前可以查当前位置附近。可以说「就找附近」。");
+    scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+    return;
+  }
+  scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+  if (!s.network) return;
+  await simulateSpeech({ service: "restaurant", intent: "implicit", dialogue: topic, engine,
+    catalogContext: { criteria: { now: true, parking: need.parking, kids: need.children,
+      restaurantFeatures: need.restaurantFeatures } } });
+  render();
+}
+
+function recommendedTool(result) {
+  const first = result.candidates?.[0];
+  if (!first) return result;
+  const ask = first.type === "music" ? "要播放吗？" : "要开始导航吗？";
+  return { ...first, prompt: `为您推荐「${first.name}」，${ask}` };
+}
+
+function markDialogueDelivered(a, source) {
+  if (s.advice !== a || a.outcome || a.delivered || !audioSafe() || !enabled("help")) return;
+  a.delivered = true;
+  adviceEvent("advice_shown", a, { channel: source, delivered: true, request_origin: "proactive" });
+}
+
+async function simulateSpeech(item) {
+  if (!item) return;
+  if (item.asr_confidence != null && item.asr_confidence < data.timing.voiceConfidence) {
+    event("intent_decision", { purpose: "help", payload: { allowed: false, reason: "low_confidence", reason_code: "low_asr_confidence" } });
+    return;
+  }
+  const explicit = externalRequest(item);
+  if (!enabled("help") && !explicit) {
+    setToast("主动帮助未开启。这段对话留在模拟器内。");
+    return;
+  }
+
+  const session = s;
+  const revision = s.purposeRevision.help;
+  const request = ++s.requestSequence;
+  const provider = s.serviceProvider;
+  const task = s.navTask, originalRoute = s.activeRoute;
+  const hasIntent = !["chit_chat", "insufficient_evidence"].includes(item.intent);
+  const lookupAllowed = hasIntent && audioSafe() && s.network && item.service;
+  let tool = null;
+  let error = "";
+  try {
+    if (lookupAllowed) tool = await data.lookup(item.service, provider, {
+      ...item.catalogContext, text: item.text, time: data.festival.stageTime[s.stage],
+    });
+  }
+  catch { error = "provider_unavailable"; }
+  if (s !== session) return;
+  if (item.dialogue && (item.dialogue !== s.cabinTopic || item.dialogue.request?.signal.aborted ||
+      Date.now() >= item.dialogue.expiresAt)) return;
+  if (item.dialogue && (!audioSafe() || document.hidden || s.liveListening || devices.utterance || speechOutput)) {
+    scheduleCabinDialogue(item.dialogue, 250);
+    return;
+  }
+  if (request !== s.requestSequence || revision !== s.purposeRevision.help || provider !== s.serviceProvider || task !== s.navTask || originalRoute !== s.activeRoute) {
+    event("service_check_discarded", { purpose: "help", payload: {
+      reason: revision !== s.purposeRevision.help ? "用途暂停或撤回，已拦截旧查询" : "会话状态已更新，已拦截旧查询",
+      reason_code: revision !== s.purposeRevision.help ? "authorization_changed" : "request_superseded",
+    } });
+    return;
+  }
+  const search = Array.isArray(tool?.candidates) ? tool : null;
+  const zeroResults = search && search.candidates.length === 0;
+  let reason = "";
+  const signature = item.dialogue ? "dialogue/" + item.dialogue.id : item.service + "/" + s.navTask;
+  if (!audioSafe()) reason = tool && (tool.expiresAt <= Date.now() || tool.valid_until === 0) ? "服务候选已过期" : "播报优先或车况未知";
+  else if (!hasIntent) reason = "无明确的可服务需求";
+  else if (!s.network) reason = "服务离线";
+  else if (!tool || !["ok", "ambiguous", "results"].includes(tool.status) && !zeroResults) reason = tool?.reason === "live_traffic_unavailable"
+    ? "当前在线地图只提供算路，实时拥堵未接入"
+    : tool?.reason === "segment_missing" ? "缺少路段数据" : error ? "第三方服务暂不可用" : "没有有效的服务结果";
+  else if (tool.expiresAt <= Date.now() || tool.valid_until === 0) reason = "服务候选已过期";
+  else if (tool.type === "reroute" && tool.destination && tool.destination !== data.navigation.target) reason = "备选目的地不一致";
+  else if (tool.type === "traffic" && (!tool.target || !tool.direction || tool.direction === "反向" || !tool.detail || !tool.observed_at || tool.valid === false)) reason = "路段、方向或路况缺失";
+  else if (tool.type === "reroute" && (s.navTask !== tool.taskId || s.activeRoute !== tool.original)) reason = "当前导航与备选不匹配";
+  else if (!explicit && s.seen.has(signature)) reason = "同一任务已提示";
+
+  event("intent_decision", { purpose: "help", payload: { intent_kind: item.intent, allowed: !reason && !zeroResults, reason, reason_code: error || tool?.reason || (reason ? "gated" : "accepted"),
+    ...(item.dialogue ? { request_origin: "proactive",
+      model_version: item.engine === "minimax" ? "MiniMax-M3" : "cabin_rules_v1" } : {}) } });
+  if (tool && audioSafe() && (explicit || enabled("help"))) {
+    event("service_check_result", { payload: { service_type: tool.type, query_state: s.network ? (tool.status === "results" ? "ok" : tool.status) : "failed", source: tool.provider || "sample",
+        ...(search ? { candidate_count: search.candidates.length } : {}) } });
+  }
+  if (item.dialogue && (reason || !search?.candidates.length || (s.modal && s.modal !== "festival"))) return;
+  if (reason) {
+    if (explicit) {
+      s.voiceCaption = "当前没有可用结果，原车机服务仍可继续使用。";
+      if (tool?.reason === "catalog_no_result") {
+        if (s.advice) closeAdvice("cancel");
+        s.voiceCaption = tool.prompt;
+        say(tool.prompt);
+      } else if (tool?.reason === "live_traffic_unavailable") say(reason);
+      else speak("unavailable");
+    }
+    if (explicit) setToast(tool?.reason === "catalog_no_result" ? tool.prompt : "服务不可用 · " + reason);
+    return;
+  }
+
+  if (s.advice && !s.advice.outcome) finalize(s.advice, "cancelled", "superseded");
+  if (s.advice?.outcome === "pending") finalize(s.advice, "unverifiable", "task_replaced");
+  const counted = !explicit && !zeroResults;
+  if (item.dialogue) {
+    dismissGreeting();
+    item.dialogue.offered = true;
+    const first = search.candidates[0];
+    const source = search.isMock ? "模拟结果，" : "";
+    const fact = first.parking === "available" ? "有停车位，" : "";
+    const hours = search.isMock ? "现在营业，" : "";
+    tool = { ...first, prompt: `${source}${first.name}${hours ? "，" + hours : "，"}${fact}要导航去这家吗？` };
+  } else if (search) {
+    tool = recommendedTool(search);
+  }
+  const a = {
+    id: counted ? "advice-" + (++s.counter) : null, revision: 1, deliveredAt: s.vehicle,
+    origin: counted ? "proactive" : "existing_voice", tool, search, item: item.dialogue ? { ...item, dialogue: item.dialogue.id } : item, result: "",
+    attempt: 0, outcome: null, pending: false, viewDetail: false, purposeRevision: s.purposeRevision.help,
+    provider, task, originalRoute, parkingOptional: tool.catalogQuery ? tool.catalogQuery.criteria.parking !== "required" : /希望|最好|尽量/.test(item.text || ""), expiresAt: Math.min(Date.now() + data.timing.adviceMs, tool.expiresAt || Infinity),
+
+  };
+  s.advice = a;
+  s.voiceCaption = tool.prompt;
+  if (counted) {
+    s.seen.add(signature);
+    if (!item.dialogue) adviceEvent("advice_shown", a, { channel: parked() ? "ui" : "voice", delivered: true });
+  }
+  if (!zeroResults) scheduleAdviceExpiry(a);
+  if (!zeroResults || explicit) speakAdvice(a);
+}
+
+function speakAdvice(a) {
+  const { tool } = a;
+  if (a.item.dialogue && !a.delivered) {
+    say(tool.prompt, () => markDialogueDelivered(a, "voice"));
+    if (parked()) {
+      render();
+      if (document.querySelector(".search-results, .voice-card")) markDialogueDelivered(a, "ui");
+    }
+    return;
+  }
+  if (tool.provider) say(tool.prompt);
+  else speak(tool.voice, tool.prompt);
+}
+
+function changeAdviceTool(a, next, announce = true) {
+  a.tool = next;
+  a.revision++;
+  if (next.catalogQuery) a.parkingOptional = next.catalogQuery.criteria.parking !== "required";
+  a.expiresAt = Math.min(Date.now() + data.timing.adviceMs, next.expiresAt || Infinity);
+  if (next.status === "no_result") clearTimeout(s.adviceTimer);
+  else scheduleAdviceExpiry(a);
+  s.voiceCaption = next.prompt;
+  if (announce) speakAdvice(a);
+}
+
+function selectSearchResult(target, snapshot, navigate = false) {
+  const a = s.advice;
+  if (!a?.search || a.pending || a.outcome || a.provider !== s.serviceProvider || !audioSafe() || !s.network ||
+      a.purposeRevision !== s.purposeRevision.help || a.task !== s.navTask || Date.now() >= a.expiresAt) return;
+  if (snapshot && (snapshot.advice !== a || snapshot.revision !== a.revision || snapshot.navTask !== s.navTask)) return;
+  const candidate = a.search.candidates.find(item => item.target === target);
+  if (!candidate || (navigate && candidate.type !== "place")) return false;
+  if (candidate === a.tool) return true;
+  if (a.origin === "proactive") adviceEvent("advice_outcome", a, {
+    action: a.search.candidates.includes(a.tool) ? "change" : "select_candidate", revision: a.revision + 1, candidate_target_ref: candidate.target,
+  });
+  changeAdviceTool(a, candidate, !navigate);
+  return true;
+}
+
+function spokenSearchChoice(phrase, candidates) {
+  const ordinal = phrase.match(/^(?:选择|选|就选|我选|我要|导航去|导航到|去|放|播放)?第(\d+|十[一二]?|[一二两三四五六七八九])(?:项|个|家|首|张|条)?(?:吧|就好)?$/);
+  if (ordinal) {
+    const digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"];
+    const number = Number(ordinal[1]) || digits.indexOf(ordinal[1].replace("两", "二"));
+    return { number, target: candidates[number - 1]?.target };
+  }
+  const name = phrase.replace(/^(?:选择|选|就选|我选|我要去|想去|去|导航去|导航到|我想听|想听|播放)/, "").replace(/吧$/, "");
+  const candidate = candidates.find(item => item.name === name);
+  return candidate ? { target: candidate.target } : null;
+}
+
+async function changeTarget(key, text = "") {
+  const a = s.advice;
+  if (!a || a.pending || !audioSafe() || !s.network || s.purposeRevision.help !== a.purposeRevision) return;
+  if (a.provider !== s.serviceProvider || (a.origin === "proactive" && !enabled("help"))) return;
+  const catalog = a.search?.catalogQuery || a.tool.catalogQuery;
+  if (a.outcome) {
+    if (catalog?.category === "music" && a.outcome === "adopted" && s.track?.target === a.tool.target) {
+      await simulateSpeech({
+        ...a.item, text, intent: "explicit",
+        catalogContext: { criteria: catalog.criteria, excluded: [...catalog.excluded, a.tool.target] },
+      });
+    }
+    return;
+  }
+  if ((a.tool.status !== "no_result" && Date.now() >= a.expiresAt) || a.task !== s.navTask) return;
+
+  const changed = catalog?.category || key || a.tool.alternative;
+  if (!changed || (!catalog && !(a.tool.choices?.includes(changed) || a.tool.alternative === changed))) return;
+  const revision = a.revision;
+  const request = ++s.requestSequence;
+  const excluded = catalog
+    ? (key === "refine" ? [] : [...catalog.excluded, a.tool.target].filter(Boolean))
+    : [];
+  const criteria = catalog && key !== "refine" && a.tool.target ? { ...catalog.criteria, target: null } : catalog?.criteria;
+  let next;
+  try {
+    next = await data.lookup(changed, a.provider, {
+      text, criteria, excluded, time: data.festival.stageTime[s.stage],
+    });
+  } catch { /* Leave the current choice in place. */ }
+  if (s.advice !== a || s.requestSequence !== request || a.revision !== revision || a.outcome || a.pending ||
+      !audioSafe() || !s.network || a.purposeRevision !== s.purposeRevision.help ||
+      a.provider !== s.serviceProvider || a.task !== s.navTask ||
+      (a.tool.status !== "no_result" && Date.now() >= a.expiresAt)) return;
+  if (!next || next.type !== a.tool.type || (next.status !== "ok" && !next.catalogQuery)) {
+    setToast("没有其他有效候选");
+    return;
+  }
+  if (a.origin === "proactive") adviceEvent("advice_outcome", a, { action: key && key !== "change" ? "clarify" : "change", revision: a.revision });
+  a.search = Array.isArray(next.candidates) ? next : null;
+  changeAdviceTool(a, recommendedTool(next));
+}
+
+async function playTrack(tool, advice) {
+  const expected = new URL(tool.track, location.href).href;
+  advice.playback = { expected, previousSrc: player.getAttribute("src"), previousTime: player.currentTime, wasPaused: player.paused };
+  player.src = expected;
+  refreshVolume();
+  const scope = new AbortController();
+  const playing = new Promise((resolve, reject) => {
+    const opts = { once: true, signal: scope.signal };
+    player.addEventListener("playing", () => {
+      if (!player.paused && player.currentSrc === expected) resolve();
+      else reject(new Error("playback_target_mismatch"));
+    }, opts);
+    player.addEventListener("error", () => reject(new Error("media_unavailable")), opts);
+    scope.signal.addEventListener("abort", () => reject(new Error("playback_not_started")), { once: true });
+  });
+  const timer = setTimeout(() => scope.abort(), 8500);
+  try { await Promise.all([player.play(), playing]); }
+  finally { clearTimeout(timer); scope.abort(); }
+}
+
+function restorePlayback(advice) {
+  const playback = advice.playback;
+  advice.playback = null;
+  if (!playback || player.src !== playback.expected) return;
+  player.pause();
+  if (playback.previousSrc) {
+    player.src = playback.previousSrc;
+    player.currentTime = playback.previousTime;
+    if (!playback.wasPaused) void player.play().catch(() => {});
+  } else {
+    player.removeAttribute("src");
+    player.load();
+  }
+}
+
+async function confirmService(retry = false, snapshot) {
+  const a = s.advice;
+  if (s.featureClarification) return;
+  if (!a || (snapshot && (snapshot.advice !== a || snapshot.revision !== a.revision || snapshot.navTask !== s.navTask)) ||
+      (a.item.dialogue && (!a.delivered || (snapshot && !snapshot.delivered))) ||
+      a.pending || a.tool.status !== "ok" || (!retry && a.outcome) || (retry && a.outcome !== "failed")) return;
+  if ((!retry && Date.now() >= a.expiresAt) || a.tool.expiresAt <= Date.now() || a.tool.valid_until === 0) {
+    finalize(a, "not_executed", "expired");
+    s.voiceCaption = "建议已过期，需重新查询。";
+    render();
+    return;
+  }
+  if (!audioSafe() || a.provider !== s.serviceProvider || a.task !== s.navTask || a.purposeRevision !== s.purposeRevision.help || (a.origin === "proactive" && !enabled("help"))) {
+    setToast("当前无法接续这条建议");
+    render();
+    return;
+  }
+  if (a.tool.type === "place" && a.tool.parking === "unknown" && !a.parkingOptional) {
+    setToast("停车条件待核实，当前未启动导航。");
+    render();
+    return;
+  }
+  a.pending = true;
+  a.outcome = null;
+  a.attempt++;
+  render();
+  if (a.origin === "proactive") adviceEvent("advice_outcome", a, { action: a.tool.type === "traffic" ? "request_detail" : "confirm", revision: a.revision, attempt: a.attempt, confirmed_target_ref: a.tool.target });
+  let tool = a.tool;
+  try {
+    if (tool.resolveWith) {
+      tool = await data.resolveSelection(tool);
+      if (s.advice !== a || a.outcome || a.purposeRevision !== s.purposeRevision.help) return;
+      if (tool.target !== a.tool.target) throw new Error("target_mismatch");
+      if (!audioSafe() || s.navTask !== a.task || !s.network) throw new Error("context_changed");
+    }
+    const receipt = await data.execute(a.item, a.attempt, s.network, tool);
+    if (s.advice !== a || a.outcome || a.purposeRevision !== s.purposeRevision.help) return;
+    if (!audioSafe() || s.navTask !== a.task || !s.network) throw new Error("context_changed");
+    if (!receipt) throw new Error("tool_unavailable");
+    if (receipt.target !== tool.target) throw new Error("target_mismatch");
+    a.tool = tool;
+    if (tool.type === "music") {
+      await playTrack(tool, a);
+      if (s.advice !== a || !audioSafe() || a.purposeRevision !== s.purposeRevision.help || a.outcome) {
+        restorePlayback(a);
+        return;
+      }
+      a.playback = null;
+      s.track = tool;
+      a.result = "正在播放「" + tool.name + "」";
+      finalize(a, "adopted", "playback_started");
+    } else if (tool.type === "traffic") {
+      a.result = tool.detail;
+      finalize(a, "adopted", "valid_traffic_delivered");
+    } else if (tool.type === "place") {
+      s.place = tool;
+      s.routeGeometry = tool.provider === "osrm" ? tool : null;
+      s.navTask = "nav-" + tool.target;
+      s.activeRoute = null;
+      s.routeOverview = false;
+      s.page = "service";
+      a.result = "已启动导航 · " + tool.name;
+      finalize(a, "adopted", "matched_poi_navigation_started");
+    } else if (tool.type === "reroute") {
+      if (s.navTask !== tool.taskId || s.activeRoute !== tool.original) throw new Error("task_changed");
+      s.activeRoute = tool.target;
+      s.routeOverview = false;
+      s.routeGeometry = tool.provider === "osrm" ? tool : null;
+      s.page = "service";
+      a.result = "已切换到" + tool.name + (tool.provider ? "。演示未接入车载定位。" : "，等待驶入新路线");
+      scheduleAdviceExpiry(a, true);
+      finalize(a, "pending", "alternate_activated");
+    }
+    s.voiceCaption = a.result;
+    setToast(a.result);
+    if (tool.provider && tool.type !== "music") say(a.result);
+    else if (tool.resultVoice) speak(tool.resultVoice, a.result);
+  } catch (error) {
+    restorePlayback(a);
+    if (s.advice !== a || a.outcome) return;
+    a.result = "当前执行失败，可以重试。";
+    s.voiceCaption = a.result;
+    const known = ["tool_unavailable", "target_mismatch", "context_changed", "task_changed", "media_unavailable", "playback_not_started", "playback_target_mismatch"];
+    finalize(a, "failed", known.includes(error.message) ? error.message : "execution_failed");
+    speak("failed");
+  } finally {
+    a.pending = false;
+    render();
+  }
+}
+
+function closeAdvice(action) {
+  const a = s.advice;
+  if (!a) return;
+  clearTimeout(s.adviceTimer);
+  if (a.pending) restorePlayback(a);
+  if (!a.outcome) {
+    if (a.origin === "proactive") adviceEvent("advice_outcome", a, { action, revision: a.revision });
+    if (action === "reject" || action === "no_response") suppressClosedDialogue(a);
+    finalize(a, action === "no_response" ? "not_executed" : "cancelled", action);
+  } else if (a.outcome === "pending") {
+    finalize(a, a.roadObserved ? "not_executed" : "unverifiable", a.roadObserved ? "distinct_segment_not_entered" : "closed_without_matching");
+  }
+  s.advice = null;
+  s.voiceCaption = "";
+  stopVoice();
+}
+
+function trackRoad(match) {
+  const a = s.advice;
+  if (a?.tool.type !== "reroute" || a.outcome !== "pending" || s.vehicle !== "driving") return;
+  if (match === "shared") a.roadObserved = true;
+  if (a.tool.provider === "osrm") {
+    a.roadObserved = false;
+    setToast("当前为在线算路，模拟路段不计入真实采纳。");
+    return;
+  }
+  if (s.navTask !== a.tool.taskId || s.activeRoute !== a.tool.target) {
+    finalize(a, a.roadObserved ? "not_executed" : "unverifiable", a.roadObserved ? "distinct_segment_not_entered" : "missing_road_match");
+    a.result = "当前导航任务已变化，未记录驶入。";
+  } else if (!["shared", "distinct"].includes(match)) {
+    finalize(a, "unverifiable", "missing_road_match");
+    a.result = "缺少有效路段匹配，无法验证驶入。";
+  } else if (match === "shared") {
+    adviceEvent("route_execution_result", a, { outcome: "pending", signal: "shared_segment" });
+    a.result = "还在共用路段，继续等待新路线证据。";
+  } else {
+    finalize(a, "adopted", "distinct_segment_entered");
+    a.result = "已驶入北门备选路段";
+  }
+  s.voiceCaption = a.result;
+}
+
+function openAlbum() {
+  if (!parked()) { setToast("驻车后可查看相册"); return; }
+  if (s.page !== "album") s.albumReturnPage = s.page;
+  s.page = "album";
+  compileAlbum();
+  if (canPreview()) {
+    s.albumView = "preview";
+    event("album_preview_shown", { purpose: "album", payload: { candidate_count: s.draft.length } });
+  } else {
+    s.albumView = s.saved ? "saved" : "preview";
+  }
+}
+
+function editSlot(index, action, value) {
+  if (!canPreview() || !s.draft[index] || s.albumExporting || s.albumView === "saved") return;
+  const slot = s.draft[index];
+  s.albumSelectionTouched = true;
+  s.albumOutput = "";
+  if (action === "replace") {
+    if (!s.capture.has(value) || !photoAsset(value) || s.draft.some(item => item.id === value)) return;
+    s.draft[index] = albumSlot(value);
+  }
+  if (action === "remove-frame") s.draft.splice(index, 1);
+  if (action === "remove-caption") Object.assign(slot, { caption: "", caption_state: "removed" });
+  if (action === "edit-caption") Object.assign(slot, { caption: value, caption_state: value ? "user_edited" : "removed" });
+  s.selectedPhotos = new Set(s.draft.map(item => item.id));
+  event("album_candidate_action", { purpose: "album", payload: { action, candidate_slot: index + 1 } });
+  s.albumError = "";
+}
+
+function saveAlbum() {
+  if (!canPreview() || s.albumExporting || s.albumView === "saved" || !s.draft.every(slot=>candidateIds().includes(slot.id))) return;
+  try {
+    if (s.failSave) { s.failSave = false; throw new Error("scripted_write_error"); }
+    const album = { date: data.festival.localDate, trip: data.festival.trip, slots: s.draft.map(item => {
+      const frame = s.liveFrames.get(item.id);
+      return frame ? { ...item, photo: { image: frame.image, title: frame.title, stage: frame.stage, time: frame.time } } : { ...item };
+    }) };
+    if (s.albumOutput) album.output = s.albumOutput;
+    localStorage.setItem(storageKey, JSON.stringify(album));
+    const readback = readAlbum();
+    if (JSON.stringify(album) !== JSON.stringify(readback)) throw new Error("readback_failed");
+    s.saved = readback;
+    s.photoMode = s.albumOutput ? "四格" : "调色";
+    s.frameIndex = 0;
+    s.albumView = "saved";
+    s.albumSavedThisTrip = true;
+    s.albumError = "";
+    event("album_save_result", { purpose: "album", payload: { storage_state: "succeeded" } });
+    setToast("已保存，可在相册中重新打开");
+  } catch (error) {
+    s.albumError = error.name === "QuotaExceededError" ? "本地存储已满，草稿已保留。" : "本地保存失败，草稿已保留。";
+    event("album_save_result", { purpose: "album", payload: { storage_state: "failed", reason_code: error.name === "QuotaExceededError" ? "storage_full" : error.message === "readback_failed" ? "readback_failed" : "write_failed" } });
+  }
+}
+
+function metric() {
+  const delivered = new Set();
+  const adopted = new Set();
+  for (const row of s.events) {
+    if (!row.advice_id) continue;
+    if (row.event_name === "advice_shown") delivered.add(row.advice_id);
+    if (row.payload?.outcome === "adopted") adopted.add(row.advice_id);
+  }
+  return {
+    delivered: delivered.size, adopted: [...adopted].filter(id => delivered.has(id)).length,
+    albumBase: Number(s.albumEverOpened), albumSaved: Number(s.albumSavedThisTrip),
+  };
+}
+
+const iconPaths = {
+  dining: '<path d="M4 3v5a3 3 0 0 0 6 0V3M7 3v18m12 0V3c-3 0-5 5-5 10h5"/>',
+  home: '<path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 21v-7h6v7"/>',
+  service: '<path d="m3 11 18-8-8 18-2-8z"/>',
+  album: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 5-4 3 2 3-3 5 5"/>',
+  music: '<path d="M9 17V5l11-2v12M9 9l11-2"/><ellipse cx="6" cy="17" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/>',
+  road: '<path d="M7 20v-8a4 4 0 0 1 4-4h8m-4-4 4 4-4 4"/>',
+  traffic: '<path d="M3 7c3-3 6-3 9 0s6 3 9 0M3 12c3-3 6-3 9 0s6 3 9 0M3 17c3-3 6-3 9 0s6 3 9 0"/>',
+  speaker: '<path d="M4 9h4l5-4v14l-5-4H4zm12 0a4 4 0 0 1 0 6m2-8a7 7 0 0 1 0 10"/>',
+  mute: '<path d="M4 9h4l5-4v14l-5-4H4zm12 1 5 5m0-5-5 5"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11v1a6 6 0 0 0 12 0v-1m-6 7v3m-3 0h6"/>',
+  place: '<path d="M19 10c0 5-7 10-7 10s-7-5-7-10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/>',
+  settings: '<path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="17" r="2" fill="currentColor"/>',
+  play: '<path d="m9 5 11 7-11 7z" fill="currentColor"/>',
+  pause: '<path d="M9 6v12m6-12v12" stroke-width="3"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  back: '<path d="M19 12H5m6 6-6-6 6-6"/>',
+  cooler: '<path d="m15 19-7-7 7-7z" fill="currentColor" stroke="none"/>',
+  warmer: '<path d="m9 5 7 7-7 7z" fill="currentColor" stroke="none"/>',
+  tune: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  log: '<path d="M5 6h14M5 12h14M5 18h14"/>',
+};
+const icon = name => '<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + iconPaths[name] + "</svg>";
+const button = (label, action, options = {}) => {
+  const { value = "", cls = "", symbol, title = "", attrs = "" } = options;
+  return '<button type="button" class="button ' + cls + '" data-action="' + e(action) + '" data-value="' + e(value) + '"' +
+    (title ? ' title="' + e(title) + '"' : "") + " " + attrs + ">" +
+    (symbol ? icon(symbol) : "") + '<span>' + e(label) + '</span></button>';
+};
+
+function topBar() {
+  const f = data.festival;
+  if (s.page === "service") return `<header class="topbar nav-status">
+  <div class="status-left">
+    <div class="avatar" title="驾驶员">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="#334155"><path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/></svg>
+    </div>
+    <span class="assistant-slot" aria-hidden="true"></span>
+    <div class="status-item">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+      <span>${e(data.cockpit.outsideTemp)}°</span>
+    </div>
+  </div>
+  <div class="status-time">${e(f.stageTime[s.stage] || f.time)}</div>
+  <div class="status-right${s.network ? "" : " offline"}">
+    <span class="nav-state">${vehicleNames[s.vehicle]}</span>
+    <div class="status-item">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6.5 6.5 17.5 17.5 12 23 12 1 17.5 6.5 6.5 17.5"/></svg>
+    </div>
+    <div class="status-item">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
+    </div>
+    <div class="status-item">
+      <span style="font-size:10px;font-weight:700;margin-right:-3px;transform:translateY(-3px);">5G</span>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="16" width="3" height="5" rx="1"/><rect x="8" y="12" width="3" height="9" rx="1"/><rect x="13" y="8" width="3" height="13" rx="1"/><rect x="18" y="4" width="3" height="17" rx="1"/></svg>
+    </div>
+  </div>
+  </header>`;
+  return `<header class="topbar">
+    <div class="journey-status"><span class="top-time">${e(f.stageTime[s.stage] || f.time)}</span><span class="top-location">${e(f.city)} · ${e(f.dateLabel)}</span>
+      <span class="vehicle-chip ${s.vehicle === "driving" ? "moving" : ""}"><i></i>${vehicleNames[s.vehicle]}</span></div>
+  </header>`;
+}
+
+function cockpitDock() {
+  const link = (label, value, symbol) => button(label, "page", { value, symbol, title: label, cls: "dock-link",
+    attrs: `aria-label="${label}"${s.page === value ? ' aria-current="page"' : ""}` });
+  const soundLabel = s.sound ? "播报开" : "播报关";
+  return `<footer class="cockpit-dock">
+    <nav class="dock-nav" aria-label="车机应用">
+      ${link("首页", "home", "home")}
+      ${link("导航", "service", "service")}
+      ${button("音乐", "start-search", { value: "music", symbol: "music", title: "音乐", cls: "dock-link", attrs: `aria-label="音乐"${parked() ? "" : " disabled"}` })}
+      ${link("相册", "album", "album")}
+      ${button("设置", "open-permissions", { symbol: "settings", title: "设置", cls: "dock-link", attrs: `aria-label="设置"${parked() ? "" : " disabled"}` })}
+    </nav>
+    <div class="cabin-temp" aria-label="座舱温度">
+      ${button("降低空调温度", "temperature", { value: "-.5", symbol: "cooler", cls: "temp-key", attrs: 'aria-label="降低空调温度"' })}
+      <strong>${s.cabinTemp.toFixed(1)}<span>°</span></strong>
+      ${button("提高空调温度", "temperature", { value: ".5", symbol: "warmer", cls: "temp-key", attrs: 'aria-label="提高空调温度"' })}
+    </div>
+    <div class="dock-right">
+      <div class="media-volume" aria-label="媒体音量">
+        ${button("−", "volume", { value: "-5", cls: "temp-key", attrs: 'aria-label="降低媒体音量"' })}
+        <span>${s.mediaVolume}%</span>
+        ${button("+", "volume", { value: "5", cls: "temp-key", attrs: 'aria-label="提高媒体音量"' })}
+      </div>
+      ${button(soundLabel, "audio", { symbol: s.sound ? "speaker" : "mute", title: soundLabel, cls: "sound-control", attrs: `aria-pressed="${s.sound}" aria-label="${soundLabel}"` })}
+    </div>
+  </footer>`;
+}
+
+function playerCard() {
+  const track = s.track;
+  const label = track ? (player.paused ? "已暂停" : "正在播放") : "车载音乐";
+  if (!parked() && !track) return "";
+  return `<section class="player-card" aria-label="车载音响" id="cockpit-player">
+    <span class="media-cover">${icon("music")}</span>
+    <div class="media-info"><small>${label}</small>${track ? '<strong>' + e(track.name) + '</strong>' : ''}</div>
+    ${parked() ? track
+      ? button(player.paused ? "继续播放" : "暂停", "toggle-player", { cls: "media-button", symbol: player.paused ? "play" : "pause" })
+      : button("找音乐", "start-search", { value: "music", cls: "media-button", symbol: "play" }) : ""}
+  </section>`;
+}
+
+function roadScene() {
+  return '<canvas id="cockpit-scene" class="cockpit-scene" aria-hidden="true"></canvas>' + speedReadout();
+}
+
+function speedReadout() {
+  return s.vehicle === "driving"
+    ? `<div class="road-instruments" aria-label="当前车速"><span aria-label="道路限速 ${data.cockpit.referenceLimit} 公里每小时">${data.cockpit.referenceLimit}</span><strong>${data.cockpit.movingSpeed}</strong><small>公里／小时</small></div>` : "";
+}
+
+function homePage() {
+  return `
+    <h1 class="visually-hidden">车机首页</h1>
+    ${roadScene()}
+    ${s.place ? `<div class="trip-readout">${icon("service")}<div><small>目的地</small><strong>${e(s.place.name)}</strong></div></div>` : ""}
+  `;
+}
+
+function festivalPopup() {
+  const f = data.festival;
+  const [year, month, day] = s.localDate.split("-");
+  const control = (label, action, symbol, cls = "") => button(label, action, {
+    cls: "icon-button " + cls, symbol, title: label, attrs: `aria-label="${e(label)}"`,
+  });
+  return `<div class="festival-layer">
+    <button class="festival-backdrop" type="button" data-action="dismiss-welcome" tabindex="-1" aria-hidden="true"></button>
+    <section class="festival-stack" role="dialog" aria-modal="true" aria-labelledby="festival-title" tabindex="-1">
+      <article class="festival-card">
+        <div class="festival-top">
+          <div class="festival-date"><span>公历 ${e(year)}</span><strong>${e(month)}/${e(day)}</strong></div>
+          <div class="actions">
+            ${control("选择体验", "open-permissions", "settings")}
+            ${control("听节日祝福", "greeting-audio", "speaker")}
+            ${control("关闭节日弹窗", "dismiss-welcome", "close", "festival-close")}
+          </div>
+        </div>
+        <div class="festival-greeting">
+          <h1 id="festival-title">${e(f.title)}</h1>
+          <div>${e(f.subtitle)}</div><p>${e(f.blessing)}</p>
+        </div>
+        <div class="festival-info">
+          <h2>节日习俗</h2><p>${e(f.customs)}</p>
+          <h2>你可以说</h2>
+          <div class="festival-chips">${festivalShortcuts.map(item => button(item.label, "festival-shortcut", { value: item.caseId || item.label, cls: "festival-chip" })).join("")}</div>
+        </div>
+      </article>
+      ${acceptance || s.companionDismissed ? "" : `<article class="festival-companion">
+        <div><h2>${e(f.companion.title)}<span>${e(f.companion.date)}</span></h2><p>${e(f.companion.blessing)}</p></div>
+        ${control("关闭" + f.companion.title + "提醒", "dismiss-companion", "close")}
+      </article>`}
+    </section>
+  </div>`;
+}
+
+function resultDescription(item, category) {
+  if (category === "music") {
+    if (!item.isMock) return {
+      kind: "歌曲", highlight: item.genre || "音乐", tags: "在线曲目",
+      meta: item.credit, side: item.length, detail: item.detail,
+    };
+    const playlist = item.kind === "歌单";
+    const playable = playlist ? item.songList.filter(song => song.playable).length : 0;
+    return {
+      kind: item.kind, highlight: playlist ? playable + " 首可播" : item.genre,
+      tags: (playlist ? item.tags : item.scenes).join(" · "),
+      meta: playlist ? "首播曲目 · " + item.selected.name : item.hasLyrics ? "有歌词" : "纯音乐",
+      side: "", detail: item.detail,
+    };
+  }
+  const kind = category === "activity" ? "活动" : "餐厅";
+  if (!item.isMock) return {
+    kind, highlight: (item.tags || []).join(" · ") || kind,
+    meta: item.detail, detail: item.detail,
+  };
+  const distance = (item.distance / 1000).toFixed(1) + " 公里";
+  const parking = { available: "有停车位", unavailable: "无停车位", unknown: "停车待核实" }[item.parking];
+  const time = "约 " + Math.round(item.duration / 60) + " 分钟";
+  const tags = item.tags.join(" · ");
+  return {
+    kind, highlight: distance, tags, side: time,
+    meta: [item.opensAt + "–" + item.closesAt, parking].filter(Boolean).join(" · "),
+    detail: [distance, time, parking].filter(Boolean).join(" · "),
+  };
+}
+
+function searchResults(a) {
+  const search = a.search;
+  const items = search.candidates;
+  const music = search.type === "music";
+  const category = search.catalogQuery.category;
+  const label = data.searchLabels[category];
+  const filters = (search.filterLabels || []).join(" · ");
+  const lead = items.length ? "为您推荐以下" + label : "没有匹配的" + label;
+  const active = items.findIndex(item => item.target === a.tool.target);
+  const current = items[active];
+  const disabled = a.pending || !s.network ? "disabled" : "";
+  const descriptions = items.map(item => resultDescription(item, category));
+  const rows = items.map((item, index) => {
+    const info = descriptions[index];
+    return `<li><button type="button" class="search-result service-item" data-action="select-search-result"
+      data-value="${e(item.target)}" aria-pressed="${index === active}" ${disabled}>
+      <span class="result-index">${index + 1}</span>
+      <span class="item-thumb cover-${index % 4}">${e(info.kind)}</span>
+      <span class="result-copy">
+        <strong>${e(item.name)}</strong>
+        <span class="item-rating"><b>${e(info.highlight)}</b>${info.tags ? " · " + e(info.tags) : ""}</span>
+        <small>${e(info.meta)}</small>
+      </span>
+      <span class="item-right">${music ? `<span class="nav-circle">${icon("play")}</span>` : ""}${e(info.side)}</span>
+    </button>${music ? "" : `<button type="button" class="quick-navigate" data-action="quick-navigate"
+      data-value="${e(item.target)}" aria-label="导航到${e(item.name)}" ${disabled}>${icon("service")}导航</button>`}</li>`;
+  }).join("");
+  const action = music ? "播放所选音乐" : "开始导航";
+  const sayChoice = items.length > 1 ? "可以说「选第二个」，再说" : "可以说";
+  const hint = current ? sayChoice + (music ? "「放吧」" : "「开始导航」") : "可语音调整条件或重新搜索";
+  const body = current ? `<div class="modal-body">
+      <ol class="search-result-list list-col" aria-label="${e(label)}候选">${rows}</ol>
+      <section class="preview-card cover-${active % 4}" aria-label="当前预览">
+        <div class="preview-content">
+          <span class="preview-badge">${a.tool === current ? "已选" : "推荐"} · 第 ${active + 1} 项</span>
+          <h3 class="preview-title" aria-live="polite">${e(current.name)}</h3>
+          <p class="preview-sub">${e(descriptions[active].detail)}</p>
+          ${button(a.pending ? "处理中" : action, "confirm", { cls:"preview-cta", attrs:disabled })}
+        </div>
+      </section>
+    </div>` : `<div class="search-empty">
+      ${icon(music ? "music" : "place")}<p>${e(search.prompt)}</p>
+      ${button("重新搜索", "start-search", { value:category, cls:"quiet" })}
+    </div>`;
+  return `<div class="service-shade service-picker">
+    <section class="voice-card service-dialog service-modal search-results" role="dialog" aria-modal="true"
+      aria-labelledby="service-title" tabindex="-1">
+      <header class="service-header modal-top">
+        <span class="source-tag"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg>小艺 · 出行助手</span>
+        ${button("关闭结果", "reject", { cls:"icon-button", symbol:"close", title:"关闭服务弹窗", attrs:'aria-label="关闭结果"' })}
+      </header>
+      <h2 class="modal-lead" id="service-title">${e(lead)}${filters ? `<span> · ${e(filters)}</span>` : ""}</h2>
+      ${body}
+      <footer class="service-actions modal-footer">
+        <span>小艺语音 · ${e(hint)}</span>
+        <span class="search-meta">${search.isMock ? "模拟数据" : "在线目录"} · ${items.length} 项</span>
+      </footer>
+    </section>
+  </div>`;
+}
+
+// The route card, speech summary and road scene must all refer to the same task.
+function navigationInfo() {
+  const alternate = s.activeRoute === data.tools.reroute.target;
+  const guidance = !s.routeGeometry && !s.place ? data.navigation.guidance[alternate ? "alternate" : "original"] : null;
+  const route = s.routeGeometry || s.place || guidance;
+  const target = s.place?.name || data.navigation.target;
+  const distance = route.distance < 1000 ? Math.round(route.distance) + "米" : Number((route.distance / 1000).toFixed(1)) + "公里";
+  const minutes = Math.max(1, Math.round(route.duration / 60));
+  const [hour, minute] = (data.festival.stageTime[s.stage] || data.festival.time).split(":").map(Number);
+  const eta = hour * 60 + minute + minutes;
+  const arrival = [Math.floor(eta / 60) % 24, eta % 60].map(n => String(n).padStart(2, "0")).join(":");
+  return { target, guidance, distance, arrival, minutes, summary: distance + " · " + minutes + "分钟" };
+}
+
+function navigationPage() {
+  const { target, guidance, distance, arrival, minutes, summary } = navigationInfo();
+  const overview = parked() && s.routeOverview;
+  const modeLabel = overview ? "返回路口" : "路线全览";
+  const title = guidance ? guidance.road : target;
+  const traffic = guidance?.traffic;
+  return `<h1 class="visually-hidden">行车导航</h1>
+    ${overview ? "" : '<canvas id="scene-canvas" aria-label="夜间行车示意"></canvas>'}
+    <div class="route-map ${overview ? "map-expanded" : "mini-map"}">
+      <canvas id="map" width="${overview ? 1800 : 320}" height="${overview ? 910 : 300}" aria-label="前往${e(target)}的路线示意图"></canvas>
+      ${overview ? "" : '<span class="mini-map-label">' + (parked() ? "全览" : "路线") + '</span>'}
+      ${parked() && !overview ? '<button class="expand-route" data-action="route-overview" aria-label="放大路线图"></button>' : ""}
+    </div>
+    ${speedReadout()}
+    <section class="nav-card nav-readout" aria-label="当前导航">
+      <div class="nav-card-main">
+        <div class="nav-turn-left">
+          ${guidance ? `<svg class="turn-${guidance.turn}" aria-label="${guidance.turn === 'left' ? '左前方' : '右前方'}" width="46" height="46" viewBox="0 0 48 48" fill="none">
+        <path d="M18 40V27C18 22 14 19 10 17" stroke="rgba(255,255,255,0.28)" stroke-width="4.5" stroke-linecap="round"/>
+        <path d="M18 40V26C18 19 22 14 31 10" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round"/>
+        <path d="M23 9L34 8L31 19" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>` : icon("service")}
+          <div class="nav-dist-wrap">
+            <div class="nav-dist">${guidance ? e(guidance.distanceM) + '<span>米</span>' : e(distance)}</div>
+            <div class="nav-road" title="${e(title)}">${e(title)}</div>
+          </div>
+        </div>
+        <div class="nav-next">${guidance?.nextDistanceM ? `<span>随后${e(guidance.nextDistanceM)}米</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 19V9a3 3 0 0 1 3-3h6"/><polyline points="15 3 19 6 15 9"/>
+      </svg>` : "导航中"}</div>
+      </div>
+      <div class="nav-card-footer"><span>${guidance ? e(summary) : "预计用时 " + minutes + "分钟"}</span><span><strong>${arrival}</strong> 到达</span></div>
+    </section>
+    <button class="top-right-btn" type="button" data-action="read-route" aria-label="播报路线" title="播报路线" ${audioSafe() ? "" : "disabled"}>
+  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+    <circle cx="12" cy="12" r="8"/>
+    <path d="M9 10v4M12 8v8M15 10v4" stroke-linecap="round"/>
+  </svg>
+</button>
+    <div class="tmc-bar-wrap" title="${traffic ? "模拟全程路况" : "暂无分段路况"}">
+      <div class="tmc-track">${(traffic || []).map(([color, height]) => `<div class="tmc-${color}" style="height:${height}%"></div>`).join("")}</div>
+      <div class="tmc-car-dot"><svg width="12" height="12" viewBox="0 0 24 24" fill="#2563eb"><path d="M12 2 3 22l9-4 9 4z"/></svg></div>
+    </div>
+    <div class="road-pill">${icon("place")}<span>${e(target)}</span></div>
+    <div class="bottom-left-controls">
+      <div class="control-group">
+        <button class="ctrl-icon-btn exit-btn" data-action="page" data-value="home" title="收起导航" aria-label="收起导航">${icon("back")}</button>
+        ${parked() ? `<button class="ctrl-icon-btn" data-action="route-overview" title="${modeLabel}" aria-label="${modeLabel}" aria-pressed="${overview}">
+          ${overview ? icon("service") : '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m2 5 7-3 6 3 7-3v17l-7 3-6-3-7 3zM9 2v17m6-14v17"/></svg>'}
+        </button>` : ""}
+      </div>
+      ${parked() ? `<div class="control-group nav-search">
+        ${button("找餐厅", "start-search", {value:"restaurant", symbol:"dining"})}
+        ${button("找活动", "start-search", {value:"activity", symbol:"place"})}
+      </div>` : ""}
+    </div>
+    ${s.routeGeometry ? '<div class="map-credit"><a target="_blank" rel="noopener noreferrer" href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> · OSRM' + (parked() && s.routeGeometry.mapUrl ? ' · <a target="_blank" rel="noopener noreferrer" href="' + e(s.routeGeometry.mapUrl) + '">查看地图</a>' : '') + '</div>' : ""}`;
+}
+
+function drawMap() {
+  const canvas = app.querySelector("#map");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const small = canvas.parentElement.classList.contains("mini-map");
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.scale(canvas.width / w, canvas.height / h);
+  ctx.fillStyle = "#151b24";
+  ctx.fillRect(0, 0, w, h);
+  const alternate = s.activeRoute === data.tools.reroute.target;
+  const points = s.routeGeometry
+    ? s.routeGeometry.coordinates.map(([lon,lat]) => [lon,-lat])
+    : s.place?.route || (alternate ? data.map.alternate : data.map.primary);
+  // Keep the dashed alternative inside the same viewport as the active route.
+  const other = !s.routeGeometry && !s.place ? (alternate ? data.map.primary : data.map.alternate) : null;
+  const bounds = other ? points.concat(other) : points;
+  const xs = bounds.map(p => p[0]), ys = bounds.map(p => p[1]);
+  const x0 = Math.min(...xs), y0 = Math.min(...ys);
+  const dx = Math.max(.00001, Math.max(...xs) - x0);
+  const dy = Math.max(.00001, Math.max(...ys) - y0);
+  const scale = Math.min((w - (small ? 32 : 470)) / dx, (h - (small ? 38 : 314)) / dy);
+  const project = ([x,y]) => [w/2 + (x-x0-dx/2)*scale, h/2 + (small ? -4 : 24) + (y-y0-dy/2)*scale];
+  function path(points, color, width, dash = []) {
+    ctx.beginPath();
+    ctx.setLineDash(dash);
+    ctx.lineWidth = width;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.strokeStyle = color;
+    points.map(project).forEach(([x,y], i) => i === 0 ? ctx.moveTo(x,y) : ctx.lineTo(x,y));
+    ctx.stroke();
+  }
+  if (!s.routeGeometry) {
+    for (const road of data.map.roads) path(road, "#303b4a", small ? 3 : 12);
+    path(data.map.water, "#203a54", small ? 6 : 29);
+    if (other) path(other, "#818fa2", small ? 1.5 : 5, small ? [3,3] : [9,10]);
+  }
+  path(points, "#08122a", small ? 6 : 15);
+  path(points, "#3788ff", small ? 4 : 10);
+  path(points, "#92d2ff", small ? 1 : 3);
+  for (const [i, pt] of [points[0], points.at(-1)].entries()) {
+    ctx.beginPath();
+    ctx.arc(...project(pt), small ? 4 : 10, 0, Math.PI*2);
+    ctx.fillStyle = i ? "#ff795e" : "#277dff";
+    ctx.fill();
+    ctx.lineWidth = small ? 1.5 : 3;
+    ctx.strokeStyle = "white";
+    ctx.stroke();
+  }
+}
+
+function albumPage() {
+  const saved = s.albumView === "saved" && s.saved;
+  const slots = saved ? saved.slots : parked() && s.stage === "return" ? s.draft || [] : [];
+  const ids = saved ? slots.map(slot=>slot.id) : parked() && s.stage === "return" ? candidateIds() : [];
+  const output = saved ? saved.output : s.albumOutput;
+  if (!slots[s.frameIndex]) s.frameIndex=0;
+  const slot = slots[s.frameIndex];
+  const asset = slot && frameFor(slot);
+  const edit = slot?.edit || {};
+  const mode = output && s.photoMode === "四格" ? "四格" : saved ? "照片" : s.photoMode === "四格" ? "调色" : s.photoMode;
+  const collage = mode === "四格";
+  const tab = (name, action, active, cls) => `<button class="${cls} ${active?"active":""}" aria-pressed="${!!active}" data-action="${action}" data-value="${name}">${name}</button>`;
+  const header = `<header class="app-header">
+    <button class="header-back" data-action="leave-album" aria-label="返回">${icon("back")}家庭相册</button>
+    <span class="header-center">${e(saved?.trip || data.festival.trip)} · ${e(saved?.date || s.localDate)}${albumDemo?" · 示例":""}</span>
+    <div class="actions">${button("本次候选","album-view",{value:"preview",cls:saved?"":"active"})}
+    ${s.saved ? button("已保存","album-view",{value:"saved",cls:saved?"active":""}) : ""}</div></header>`;
+  if (!ids.length) return header + `<section class="album-empty">${icon("album")}
+    <h2>${s.stage==="return"?"本次没有可用照片":"回程驻车后可预览"}</h2>
+    ${!enabled("album") ? button("前往授权","open-permissions",{cls:"primary"}) :
+      candidateIds().length ? button("已回程，整理照片","album-return",{cls:"primary"}) : "<p>拍照后，照片将归入本次行程。</p>"}
+    ${!albumDemo && !acceptance ? '<a href="?album=sample" target="_blank" rel="noopener">查看示例相册</a>' : ""}</section>`;
+  const thumbs = ids.map(id=>{
+    const i=slots.findIndex(item=>item.id===id);
+    const frame=i<0?photoAsset(id):frameFor(slots[i]);
+    if (!frame) return "";
+    const selected=i>=0;
+    return `<div class="thumb-item ${id===slot?.id?"active":""}">
+      <button class="thumb-photo" data-action="${selected?"edit-frame":"toggle-candidate"}" data-value="${selected?i:e(id)}" aria-label="${e(frame.title)}">
+      <img src="${e(frame.image)}" style="filter:${e(photoFilter(slots[i]?.edit))}" alt=""><span class="thumb-tag">${stageNames[frame.stage]} · ${e(frame.time)}</span></button>
+      ${saved?"":`<button class="candidate-tile" aria-pressed="${selected}" aria-label="${selected?"移出":"加入"}${e(frame.title)}" data-action="toggle-candidate" data-value="${e(id)}">${selected?i+1:"+"}</button>`}</div>`;
+  }).join("");
+  const controls = !saved && asset && !collage;
+  const toolbar = controls ? `<div class="tool-group">${Object.keys(ratios).map(r=>tab(r,"crop",(edit.ratio||"原图")===r,"ratio-btn")).join("")}</div>
+    <div class="tool-group">${tab("网格","grid",s.grid,"ratio-btn")}${tab("还原","restore",false,"tool-btn")}</div>` : `<strong>${collage?"家庭四格":saved?"已保存照片":"请从左侧加入照片"}</strong>`;
+  const preview = collage ? `<div class="collage-output"><img src="${e(output)}" alt="宋干节家庭四格成片"></div>` : asset ? `<div class="photo-surface">
+    <img id="album-photo" src="${e(asset.image)}" style="filter:${e(photoFilter(edit))}" alt="${e(asset.title)}">
+    ${controls && s.grid?'<div class="crop-grid"><i class="corner c-tl"></i><i class="corner c-tr"></i><i class="corner c-bl"></i><i class="corner c-br"></i></div>':""}
+    <div class="photo-watermark"><div class="wm-left"><span class="wm-loc">${e(slot.caption || asset.title)}</span><span class="wm-meta">${e(asset.time)} · ${stageNames[asset.stage]}</span></div><div class="wm-brand">${e(data.festival.title)}</div></div></div>` : "";
+  const filters = asset && !saved && mode==="调色" ? `<h3 class="section-head">照片滤镜</h3><div class="filter-grid">
+    ${Object.keys(looks).map(name=>`<button class="filter-card ${(edit.look||"原片")===name?"active":""}" data-action="look" data-value="${name}"><img src="${e(asset.image)}" style="filter:${photoFilter({look:name})}" alt=""><span class="filter-name">${name}</span></button>`).join("")}</div>
+    <h3 class="section-head">精细调整</h3><div class="sliders-box">${Object.entries({light:"亮度",contrast:"对比度",color:"饱和度"}).map(([key,label])=>`<label class="slider-row"><span>${label}</span><span class="slider-bound">−50</span><input type="range" aria-label="${label}" data-adjust="${key}" min="-50" max="50" value="${edit[key]||0}"><span class="slider-bound">50</span><output class="slider-val">${edit[key]||0}</output></label>`).join("")}</div>` : "";
+  return header + `<div class="workbench" ${s.albumExporting?"inert":""}>
+    <aside class="glass-panel left-panel"><h2 class="panel-title">${saved?"已保存":"高光候选"} · ${ids.length} 张</h2><div class="thumb-list">${thumbs}</div>
+    <div class="panel-title">${saved?"共":"已选"} ${slots.length} / 4</div></aside>
+    <section class="center-col"><div class="canvas-toolbar">${toolbar}</div><div class="canvas-frame">${preview}</div>
+    <div class="film">${slots.map((item,i)=>`<button data-action="edit-frame" data-value="${i}" class="sub-btn" aria-pressed="${!collage&&item===slot}">${i+1}　${e(frameFor(item)?.title)}</button>`).join("")}</div></section>
+    <aside class="glass-panel right-panel"><div class="mode-tabs">${[...(saved?["照片"]:["调色","配文与换图"]),...(output?["四格"]:[])].map(m=>tab(m,"photo-mode",mode===m,"mode-tab")).join("")}</div>
+      ${filters || (controls && mode==="配文与换图"?frameEditor(slot):`<p>${collage?"四格已生成":e(slot?.caption || asset?.title || "还没有选择照片")}</p>`)}
+      <div class="album-primary">${s.albumError&&!saved?`<p role="alert" class="warning">${e(s.albumError)}</p>`:""}
+      ${output?`<a class="button quiet" download="宋干节家庭四格.jpg" href="${e(output)}">下载四格</a>`:""}
+      ${saved?button("删除成品","request-delete",{cls:"danger"}):
+        (!output?button(s.albumExporting?"生成中":"生成家庭四格","generate-four",{cls:"quiet",attrs:slots.length!==4?"disabled":""}):"")+
+        button(s.albumError?"重试保存":"保存相册","save-album",{cls:"primary",attrs:slots.length?"":"disabled"})}</div></aside></div>`;
+}
+
+function fitAlbumPhoto() {
+  const img = app.querySelector("#album-photo");
+  if (!img) return;
+  const slot=(s.albumView==="saved"?s.saved.slots:s.draft)[s.frameIndex];
+  function fit() {
+    const ratio=cropRatio(slot?.edit)||img.naturalWidth/img.naturalHeight;
+    const surface=img.parentElement, box=surface.parentElement;
+    const w=Math.min(box.clientWidth,box.clientHeight*ratio);
+    surface.style.width=w+"px";
+    surface.style.height=w/ratio+"px";
+  }
+  if(img.naturalWidth) fit();
+  else img.onload=fit;
+}
+
+function adjustPhoto(key,value) {
+  if(!canPreview() || s.albumView==="saved" || s.albumExporting) return;
+  const slot=s.draft[s.frameIndex];
+  if(!slot) return;
+  slot.edit=key ? {...slot.edit,[key]:value} : {};
+  s.albumSelectionTouched=true;
+  s.albumOutput="";
+  s.albumError="";
+  for(const img of app.querySelectorAll("#album-photo,.thumb-item.active img")) img.style.filter=photoFilter(slot.edit);
+}
+
+function frameEditor(slot) {
+  const choices = candidateIds().filter(id => !s.draft.some(item => item.id === id));
+  return `<div class="frame-editor">
+    <label>照片配文<textarea id="caption-edit" rows="2" maxlength="140" placeholder="输入配文">${e(slot.caption)}</textarea></label>
+    <div class="actions">${button("应用配文", "apply-caption", { cls:"quiet" })}${button("删除配文", "remove-caption", { cls:"quiet" })}</div>
+    ${choices.length ? `<div class="frame-replacements" aria-label="换一张">${choices.map(id => {
+      const photo = photoAsset(id);
+      return `<button type="button" data-action="replace-frame" data-value="${e(id)}" aria-label="${e("换成" + photo.title)}"><img src="${e(photo.image)}" alt=""></button>`;
+    }).join("")}</div>` : ""}
+    ${button("删掉这张", "remove-frame", { cls:"danger" })}
+  </div>`;
+}
+
+function serviceLayer() {
+  const clarification = s.featureClarification;
+  const a = s.advice;
+  if (s.modal || !audioSafe() || (!clarification && (!a || (a.outcome && a.outcome !== "failed")))) return "";
+  const tool = a?.tool;
+  const searchLabel = a?.search ? data.searchLabels[a.search.catalogQuery.category] + "搜索结果" : "";
+  const actionLabel = { traffic:"查询路况", music:"播放所选音乐", reroute:"走这条", place:"开始导航" };
+  const title = clarification ? "餐厅条件确认" : a.outcome === "failed" ? "服务暂不可用" :
+    searchLabel || ({ traffic:"路况查询", reroute:"备选路线", music:"音乐推荐", place:"地点推荐" })[tool.type] || "确认地点";
+  const message = clarification?.prompt || s.voiceCaption;
+  if (!parked()) {
+    return `<aside class="voice-card compact-advice" aria-label="行车语音确认">
+      <small>${e(title)}</small>
+      ${!clarification && !a.outcome && tool.name ? '<strong>' + e(tool.name) + '</strong>' : ""}
+      <p>${e(message)}</p>
+    </aside>`;
+  }
+  const closeAction = clarification ? "feature-clarification" : "reject";
+  let content;
+  if (clarification) {
+    content = `<p class="service-copy">${e(message)}</p><div class="actions end-actions">
+      ${button("取消", closeAction, { value:"cancel", cls:"quiet" })}
+      ${button("按" + clarification.tag + "筛选", "feature-clarification", { value:"accept", cls:"primary" })}</div>`;
+  } else if (a.outcome === "failed") {
+    content = `<p class="service-copy">${e(message)}</p><div class="actions end-actions">
+      ${button("取消", "close-advice", { cls:"quiet" })}${button("重试", "retry", { cls:"primary" })}</div>`;
+  } else if (a.search) {
+    return searchResults(a);
+  } else {
+    const choices = tool.status === "ambiguous" ? tool.choices.map(key => button(key === "restaurant" ? "餐厅" : "活动地点", "clarify", { value:key, cls:"quiet" })).join("") : "";
+    const confirm = tool.status === "ok" ? button(a.pending ? "处理中" : actionLabel[tool.type] || "确认", "confirm",
+      { cls:"primary", attrs:a.pending || !s.network ? "disabled" : "" }) : "";
+    content = `<p class="service-copy">${e(message)}</p>
+      ${tool.type === "reroute" && a.viewDetail ? '<p class="route-detail">' + e(tool.detail) + '</p>' : ""}
+      <div class="actions end-actions">${button(tool.type === "reroute" ? "继续原路线" : "取消", "reject", { cls:"quiet" })}
+        ${tool.type === "reroute" && !a.pending ? button(a.viewDetail ? "收起详情" : "路线详情", "route-detail", { cls:"quiet" }) : ""}
+        ${choices}${confirm}</div>`;
+  }
+  return `<div class="service-shade"><section class="voice-card service-dialog" role="dialog" aria-modal="true" aria-labelledby="service-title">
+    <header class="service-header"><span class="task-icon">${icon(tool?.type === "music" ? "music" : tool?.type === "reroute" ? "road" : "place")}</span>
+      <h2 id="service-title">${e(title)}</h2>
+      ${button("关闭", closeAction, { value: clarification ? "cancel" : "", cls: "icon-button", symbol:"close", attrs: 'aria-label="关闭服务弹窗"' })}</header>
+    ${content}
+  </section></div>`;
+}
+
+async function handleVoice(original, info = {}) {
+  const explicitVoice = info.explicit === true || s.explicitVoiceActive;
+  if ((!enabled("help") && !explicitVoice) || s.vehicle === "unknown") return;
+  const snapshot = info.context;
+  if (snapshot && (snapshot.session !== s || snapshot.helpRevision !== s.purposeRevision.help)) return;
+  let text = data.normalizeVoice(original.trim());
+  if (s.cabinTopic && !s.cabinTopic.offered) text = text.replace(/((?:那)?(?:我们|咱们))去老吃(?=[，。！？,.!?]|$)/, "$1去哪吃");
+  if (s.advice?.item.dialogue && s.advice.delivered && !s.advice.outcome) {
+    text = text.replace(/^(到航|导杭|倒航|道行)(?=(?:到|去)(?:这家|那家|那里))/, "导航");
+  }
+  let phrase = text.replace(/[\s，。！？、,.!?：:]/g, "").replace(/^(?:你好车机|你好助手|你好)/, "");
+  const activeMusicChoice = s.advice?.tool.type === "music" && s.advice.tool.status === "ok" && !s.advice.outcome && !s.advice.pending;
+  if (activeMusicChoice && /^(?:好[的啊吧呀行]?|嗯|可以)?(?:播放|[放方播])[爸罢吧]$/.test(phrase)) {
+    const fix = new Map([["方", "放"], ["爸", "吧"], ["罢", "吧"]]);
+    text = text.replace(/([方放播])([爸罢吧])([\s，。！？、,.!?：:]*)$/, (_, action, ending, punctuation) =>
+      (fix.get(action) || action) + (fix.get(ending) || ending) + punctuation);
+    phrase = phrase.replace(/([方放播])([爸罢吧])$/, (_, action, ending) => (fix.get(action) || action) + (fix.get(ending) || ending));
+  }
+  if (s.explicitVoiceActive) stopExplicitVoice();
+  s.livePartial = "";
+  s.liveSpeech = text;
+  clearTimeout(captionTimer);
+  captionTimer = setTimeout(() => { s.liveSpeech = ""; refreshTranscript(); }, 3800);
+  refreshTranscript();
+  if (info.confidence != null && info.confidence < data.timing.voiceConfidence) {
+    event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "low_asr_confidence" } });
+    return;
+  }
+  if (s.modal === "festival" && audioSafe()) {
+    const question = festivalShortcuts.find(item => item.answer && item.label === phrase);
+    if (question) {
+      answerFestivalQuestion(question.answer);
+      render();
+      return;
+    }
+    if (/^关闭(?:宋干节|节日)(?:祝福|弹窗|卡片?)$/.test(phrase)) {
+      dismissGreeting();
+      render();
+      return;
+    }
+  }
+  const activeAdvice = s.advice;
+  const command = data.voiceCommands.find(item => item.pattern.test(phrase));
+  const directedService = explicitVoice || /^(?:你好(?:车机|助手)?|请|帮我|给我|推荐|搜|找一家|找一首|我想去|我想听|导航|播放|查一下|查下|查询|切换)/.test(text);
+  const isTagSearch = data.catalog.restaurantRequest(text);
+  const restaurantContext = command?.caseId === "restaurant" || isTagSearch ||
+    activeAdvice?.search?.catalogQuery.category === "restaurant" || !!s.cabinTopic;
+  const cabinCues = CabinDialogue.cues(text);
+  if (["music", "activity"].includes(command?.caseId) &&
+      (cabinCues.excluded || /不想听|不想去|不要推荐|别推荐|不用推荐|不想玩|不想放/.test(phrase))) return;
+  if (restaurantContext && cabinCues.nonCurrent) {
+    if (info.overlappedPlayback) return;
+    s.featureClarification = null;
+    clearCabinDialogue();
+    if (!directedService && activeAdvice?.item.dialogue && !activeAdvice.outcome) closeAdvice("cancel");
+    event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "restaurant_time_not_current" } });
+    if (directedService && audioSafe()) {
+      const message = "目前可以查现在能去的餐厅。";
+      setToast(message); say(message);
+    }
+    render();
+    return;
+  }
+  if (s.featureClarification && !info.overlappedPlayback) {
+    if (/^(?:是|是的|对|没错|就按这个|按这个筛选)$/.test(phrase)) {
+      await resolveFeatureClarification(true);
+      return;
+    }
+    if (command?.action === "reject") {
+      await resolveFeatureClarification(false);
+      return;
+    }
+    if (command || directedService || isTagSearch) s.featureClarification = null;
+    else return;
+  }
+  if (restaurantContext && audioSafe() && !info.overlappedPlayback) {
+    const hint = data.catalog.featureSpeechCandidate(text);
+    if (hint) { askRestaurantFeature(hint, explicitVoice); return; }
+  }
+  if (multiTurn && s.cabinTopic && !directedService && !info.overlappedPlayback && cabinCues.excluded &&
+      collectCabinTurn(text, info)) { render(); return; }
+  if (activeAdvice?.search && !activeAdvice.outcome) {
+    const isMusic = activeAdvice.search.type === "music";
+    const play = /^(?:好[的啊吧呀行]?|嗯|可以|行|那|就)?(?:放吧|播放吧|播吧|确认播放|开始播放|播放所选音乐)$/.test(phrase);
+    const navigate = CabinDialogue.directedConfirm(phrase);
+    if (isMusic ? play : navigate) {
+      if (!audioSafe() || s.modal) return;
+      await confirmService(false, snapshot);
+      return;
+    }
+    if (play || navigate || command?.action === "confirm") return;
+  } else if (CabinDialogue.directedConfirm(phrase) && !activeAdvice && !directedService) {
+    return;
+  }
+  if (multiTurn && !directedService && (!command || (command.action === "service" && command.caseId === "restaurant")) &&
+      !(activeAdvice?.search && !activeAdvice.outcome && data.catalog.isRefinement(activeAdvice.search.catalogQuery.category, phrase)) &&
+      collectCabinTurn(text, info)) return;
+  if (!audioSafe()) return;
+  if (directedService || (command?.action === "service" && command.caseId !== "restaurant")) clearCabinDialogue();
+  const resultChoice = activeAdvice?.search && !activeAdvice.outcome && spokenSearchChoice(phrase, activeAdvice.search.candidates);
+  if (resultChoice) {
+    if (resultChoice.target) selectSearchResult(resultChoice.target, snapshot);
+    else {
+      setToast("没有第 " + resultChoice.number + " 项。");
+      if (!parked()) say("没有这个序号。");
+    }
+    render();
+    return;
+  }
+  const catalog = activeAdvice?.search?.catalogQuery || activeAdvice?.tool.catalogQuery;
+  const namedCategory = (s.serviceProvider === "sample" ? data.catalog.detectCategory(phrase) : null)
+    || (isTagSearch ? "restaurant" : null);
+  const spokenCategory = namedCategory || (data.catalog?.categories.includes(command?.caseId) ? command.caseId : null);
+  const canRefine = catalog && (!s.advice.outcome || (catalog.category === "music" && s.advice.outcome === "adopted"));
+  if (canRefine && (!spokenCategory || spokenCategory === catalog.category) && data.catalog.isRefinement(catalog.category, phrase)) {
+    if (!snapshot || (snapshot.advice === s.advice && snapshot.revision === s.advice.revision && snapshot.navTask === s.navTask)) {
+      await changeTarget(phrase.startsWith("换") ? "change" : "refine", phrase);
+    }
+    render();
+    return;
+  }
+  const match = command || (namedCategory && { action: "service", caseId: namedCategory });
+  if (!match) { refreshDevices(); return; }
+  switch (match.action) {
+    case "interrupt": stopVoice(); break;
+    case "photo": await takeLivePhoto(true); break;
+    case "save": saveAlbum(); break;
+    case "album": openAlbum(); break;
+    case "home": dismissGreeting(); s.page = "home"; break;
+    case "festival":
+      if (s.modal === "festival") speak(data.festival.welcomeAudio);
+      else if (acceptance && parked() && s.greeted) { s.page = "home"; s.modal = "festival"; }
+      else setToast(s.greeted ? "本次节日祝福已收起。" : "当前没有可用的节日祝福。");
+      break;
+    case "pauseMusic":
+      player.pause();
+      event("music_player_stopped", { payload: { source: s.track?.provider || "sample" } });
+      break;
+    case "resumeMusic":
+      if (s.track) await player.play().catch(() => setToast("播放器无法继续播放"));
+      break;
+    case "stopListening": updatePurpose("help", "paused"); break;
+    case "stopCamera": updatePurpose("album", "paused"); break;
+    case "reject":
+      if (snapshot && (snapshot.advice !== s.advice || snapshot.revision !== s.advice?.revision)) break;
+      if (s.modal === "festival") dismissGreeting();
+      else closeAdvice("reject");
+      break;
+    case "change":
+      if (!snapshot || (snapshot.advice === s.advice && snapshot.revision === s.advice?.revision && snapshot.navTask === s.navTask)) await changeTarget();
+      break;
+    case "confirm":
+      if (!s.advice?.search && (phrase === "就这个" || phrase === "就那个" ||
+          (s.advice?.revision > 1 && (!snapshot || !/开始导航|这条新路线|放吧|播放吧/.test(phrase))))) {
+        setToast("请确认当前候选，或明确说「开始导航」。");
+      } else await confirmService(false, snapshot);
+      break;
+    case "service": {
+      if (s.advice?.tool.status === "ambiguous" && s.advice.tool.choices?.includes(match.caseId)) {
+        await changeTarget(match.caseId);
+        break;
+      }
+      const example = data.cases.find(item => item.id === match.caseId);
+      if (example) {
+        s.modal = "";
+        const pastChatter = /昨天|以前|上次|去年|刚才那条/.test(text) && !directedService;
+        const ambiguousRoad = match.caseId === "reroute" && /那段|那条/.test(text) && !directedService;
+        if (ambiguousRoad) { setToast("要查当前路线，还是另一段路？"); return; }
+        await simulateSpeech({ ...example, text, intent: pastChatter ? "chit_chat" : directedService ? "explicit" : "implicit", origin: info.origin || "voice" });
+      }
+      break;
+    }
+  }
+  render();
+}
+
+function refreshTranscript() {
+  const target = document.getElementById("cockpit-transcript");
+  if (!target) return;
+  const listening = s.vehicle !== "unknown" && (s.liveListening || Boolean(s.livePartial));
+  const pending = s.featureClarification?.prompt || (!s.advice?.outcome && s.advice && s.voiceCaption);
+  // 浏览器拦截自动播报或播报结束时，仍保留欢迎字幕及可点按的助手入口。
+  const greetingText = s.modal === "festival" ? data.voicePlaybackText.welcome : "";
+  const text = (listening && (s.livePartial || "正在听…")) || speechOutput?.text || s.toast || s.liveSpeech || pending || greetingText;
+  const state = listening ? "listening" : speechOutput && !speechOutput.pending ? "speaking" : text ? "active" : "idle";
+  target.hidden = !text;
+  target.querySelector("span").textContent = listening || (!speechOutput && !s.toast && s.liveSpeech) ? "乘员" : "车内助手";
+  target.querySelector("b").textContent = text || "";
+  target.parentElement.dataset.state = state;
+}
+
+function refreshDevices() {
+  const micState = document.querySelector("#purpose-mic-state");
+  const cameraState = document.querySelector("#purpose-camera-state");
+  if (micState) micState.textContent = devices.status.mic;
+  if (cameraState) cameraState.textContent = devices.status.camera;
+  refreshTranscript();
+}
+
+function demoTray() {
+  return `<section class="demo-tray" aria-label="演示控制">
+    <div class="demo-top"><div class="demo-name">${icon("tune")}<strong>演示控制</strong><span>模拟数据</span></div>
+      <div class="segmented" role="group" aria-label="模拟驾驶状态">
+        ${[["parked","驻车"],["driving","行车"],["return","回程驻车"]].map(([value,label]) => button(label, "vehicle", {value, cls:(value === "return" ? parked() && s.stage === "return" : s.vehicle === value && (value !== "parked" || s.stage !== "return")) ? "active" : ""})).join("")}
+      </div>
+      <div class="demo-tools">${button("模拟上车","reboard",{cls:"quiet"})}${button("会话日志","logs",{cls:"quiet",symbol:"log"})}${button("重置","reset",{cls:"quiet"})}</div>
+    </div>
+    <div class="demo-inputs">
+      <label class="select-wrap"><span>车内对话</span><select id="demo-case" aria-label="选择车内对话">${data.cases.map(c => '<option value="' + e(c.id) + '"' + (c.id === s.selectedCase ? " selected" : "") + ">" + e(c.label) + "</option>").join("")}</select></label>
+      ${button("模拟说出", "simulate", { cls:"primary", symbol:"mic" })}
+      ${button("异常场景", "scenario-options", {cls:"quiet"})}
+    </div>
+    ${s.currentMoment ? `<div class="transcript"><span>${e(s.currentMoment.speaker || "示例输入")}</span><b>${e(s.currentMoment.text)}</b></div>` : ""}
+    ${s.advice && !s.advice.outcome ? `<div class="signals"><span>建议后未接续</span>${button("模拟无响应", "ignore-advice", {cls:"quiet small"})}</div>` : ""}
+    ${s.advice?.outcome === "pending" && s.vehicle === "driving" && s.advice.tool.provider !== "osrm" ? `<div class="signals"><span>模拟导航回执</span>${button("驶入共用路段", "road-signal", {value:"shared",cls:"quiet small"})}${button("驶入备选独有路段", "road-signal", {value:"distinct",cls:"quiet small"})}${button("路段证据缺失", "road-signal",{value:"unknown",cls:"quiet small"})}</div>` : ""}
+  </section>`;
+}
+
+function modal(title, body) {
+  return `<div class="scrim"><section class="sheet" role="dialog" aria-modal="true" aria-label="${e(title)}"><div class="sheet-head"><h2>${e(title)}</h2>${button("关闭","close-modal",{cls:"icon-button",symbol:"close",attrs:'aria-label="关闭"'})}</div>${body}</section></div>`;
+}
+
+const eventLabels = {
+  trial_invite_shown: "节日邀请已送达", trial_invite_dismissed: "关闭节日邀请",
+  purpose_intro_shown: "查看用途说明", purpose_decision: "用途选择", mode_state_changed: "用途状态变化",
+  capture_window_opened: "开始相册取材", album_candidates_ready: "相册候选已生成", album_preview_shown: "已打开相册预览",
+  album_candidate_action: "编辑相册", album_save_result: "相册保存结果", intent_decision: "判断介入时机",
+  voice_barged_in: "乘员插话，停止播报", service_check_result: "查询服务", advice_shown: "服务建议已送达", advice_outcome: "乘员回应",
+  route_execution_result: "改道执行结果", secondary_service_result: "服务执行结果",
+};
+const eventDetailLabels = {
+  confirm: "确认", select_candidate: "选择搜索结果", request_detail: "查询详情", clarify: "补充信息", change: "改选",
+  reject: "拒绝", cancel: "关闭", no_response: "无响应",
+  replace: "更换照片", "remove-frame": "删除照片", "edit-caption": "编辑配文", "remove-caption": "删除配文",
+  unknown_vehicle: "车况未知", purpose_stopped: "用途已停止", superseded: "建议已被替换",
+  task_replaced: "任务已被替换", playback_started: "音乐已开始播放", valid_traffic_delivered: "已收到有效路况",
+  matched_poi_navigation_started: "已启动目标地点导航", alternate_activated: "备选路线已激活",
+  tool_unavailable: "服务暂不可用", closed_without_matching: "关闭时缺少路段证据",
+  missing_road_match: "缺少路段匹配结果", shared_segment: "驶入共用路段", distinct_segment_entered: "驶入备选路线独有路段",
+  ok: "查询成功", ambiguous: "目标待澄清", stale: "数据已过期", no_result: "没有查询结果", failed: "失败", succeeded: "成功",
+};
+function eventRow(entry) {
+  const detail = entry.payload || {};
+  const adviceNumber = entry.advice_id?.replace(/^advice-/, "");
+  const notes = [
+    adviceNumber && "建议 " + adviceNumber,
+    data.serviceLabels[entry.metric_service_type || detail.service_type],
+    purposeLabels[entry.purpose],
+    outputs[detail.outcome],
+    eventDetailLabels[detail.action],
+    eventDetailLabels[detail.signal],
+    detail.reason,
+    stateLabels[detail.processing_state || detail.decision] || eventDetailLabels[detail.decision],
+    eventDetailLabels[detail.storage_state || detail.query_state],
+    stageNames[detail.stage],
+  ].filter(Boolean);
+  return `<p><strong>${e(eventLabels[entry.event_name] || "会话事件")}</strong><span>${e(notes.join(" · "))}</span></p>`;
+}
+
+function activeModal() {
+  if (s.modal === "tools" && testTools) return modal("验收工具", demoTray());
+  if (s.modal === "apps") return modal("应用中心", `<div class="app-shortcuts">
+    ${button("找餐厅", "start-search", { value:"restaurant", cls:"quiet", symbol:"place" })}
+    ${button("找活动", "start-search", { value:"activity", cls:"quiet", symbol:"place" })}
+    ${button("家庭相册", "page", { value:"album", cls:"quiet", symbol:"album" })}
+    ${button("音乐", "start-search", { value:"music", cls:"quiet", symbol:"music" })}
+  </div>`);
+  if (s.modal === "startup-audio") return modal("媒体音量", `<div class="volume-sheet">
+    <div class="volume-stepper" aria-label="当前媒体音量">
+      ${button("音量－", "volume", { value:"-5", cls:"quiet" })}<strong>${s.mediaVolume}%</strong>
+      ${button("音量＋", "volume", { value:"5", cls:"quiet" })}
+    </div>
+    ${button(s.sound ? "关闭助手播报" : "开启助手播报", "audio", { cls:"quiet", symbol:s.sound ? "speaker" : "mute" })}
+  </div>`);
+  if (s.modal === "permissions") {
+    return modal("用途与权限", `<p class="sheet-copy">驻车和行车时均可运行。可随时暂停或撤回。</p>
+     ${cloudControls()}
+     ${Object.entries(purposeLabels).map(([key,label]) => {
+       const current = s.purpose[key], on = current === "on";
+       return `<div class="permission-row"><span class="round-icon ${key === "album" ? "violet" : ""}">${icon(key === "album" ? "album" : "mic")}</span><div><h3>${label}</h3><p>${key === "album" ? "音视频用于挑选行程高光，回程驻车后预览。" : "音频用于判断是否需要路况、导航或音乐帮助。"}</p><small id="purpose-${key === "album" ? "camera" : "mic"}-state"></small></div><div class="permission-actions">${button(on ? "暂停" : current === "paused" ? "恢复" : "开启", "purpose-change", {value:key + ":" + (on ? "paused" : "on"), cls:on ? "quiet" : "primary"})}${["on","paused"].includes(current) ? button("撤回","purpose-change",{value:key + ":revoked",cls:"quiet"}) : ""}</div></div>`;
+     }).join("")}
+     <p class="footnote">${acceptance ? "验收模式默认关闭两项用途。" : "默认开启两项演示用途。"}首次使用真实设备时需在浏览器允许访问。</p>
+     <div class="actions">${button("重新连接语音与相机", "connect-live", {cls:"quiet"})}
+     ${songkranServices.available && !acceptance ? button(s.serviceProvider === "live" ? "使用模拟数据" : "使用在线服务", "change-provider", { value:s.serviceProvider === "live" ? "sample" : "live", cls:"quiet" }) : ""}</div>
+     <div class="sheet-footer">${Object.values(s.purpose).includes("on") ? button("完成","close-modal",{cls:"primary"}) : button("暂不开启","skip-permissions",{cls:"quiet"})}</div>`);
+  }
+  if (s.modal === "options") {
+    return modal("异常场景与样本设置", `<div class="setting-list">
+      <label>服务来源<select id="demo-service-provider"><option value="live" ${s.serviceProvider === "live" ? "selected" : ""} ${songkranServices.available ? "" : "disabled"}>在线第三方</option><option value="sample" ${s.serviceProvider === "sample" ? "selected" : ""}>预置服务</option></select></label>
+      <label>服务网络<select id="demo-network"><option value="online" ${s.network ? "selected":""}>在线</option><option value="offline" ${s.network ? "":"selected"}>离线</option></select></label>
+      <label>播报优先级<select id="demo-priority"><option value="free" ${s.priority === "free" ? "selected":""}>可播报</option><option value="navigation" ${s.priority === "navigation" ? "selected":""}>导航播报占用</option><option value="alert" ${s.priority === "alert" ? "selected":""}>驾驶告警</option></select></label>
+      <label>相册来源<select id="demo-source"><option value="live" ${s.source === "live" ? "selected" : ""}>真实摄像头</option><option value="sample" ${s.source === "sample" ? "selected" : ""}>预置素材</option></select></label>
+      <label>预置样本<select id="demo-profile" ${s.source === "live" || s.albumEverOpened ? "disabled":""}>${[["full","完整相册"],["sparse","素材不足"],["empty","零候选"]].map(([key,label])=>'<option value="'+key+'"'+(s.profile===key?' selected':'')+'>'+label+'</option>').join("")}</select></label>
+      ${s.albumEverOpened ? '<small>切换来源会清空本次候选。已保存的相册继续可用。</small>' : ""}
+    </div>
+    <p class="footnote">模拟语音管理已授权用途</p>
+    <div class="actions">${Object.entries(purposeLabels).filter(([key]) => ["on","paused"].includes(s.purpose[key])).map(([key,label]) =>
+      button((enabled(key) ? "暂停" : "恢复") + label,"purpose-change",{value:key + ":" + (enabled(key) ? "paused" : "on"),cls:"quiet"}) +
+      button("撤回" + label,"purpose-change",{value:key + ":revoked",cls:"quiet"}) +
+      (enabled(key) ? button("结束" + label,"purpose-change",{value:key + ":ended",cls:"quiet"}) : "")
+    ).join("")}</div>
+    <div class="actions sheet-footer">
+      ${button("车况未知","vehicle",{value:"unknown",cls:"quiet"})}
+      ${button(s.failSave ? "已安排保存失败" : "下次保存失败","fail-save",{cls:"quiet"})}
+      ${button("模拟再次上车","reboard",{cls:"quiet"})}
+    </div>`);
+  }
+  if (s.modal === "logs") {
+    const m = metric();
+    const format = (num,denom) => denom ? num + " / " + denom : "—";
+    const recent = [...s.events].reverse().filter(i => s.logFilter !== "services" || i.advice_id).slice(0,30);
+    return modal("本次演示日志", `<div class="metrics">
+      <div><span>二次服务实际采纳</span><strong>${format(m.adopted,m.delivered)}</strong><small>采纳建议 / 已送达建议</small></div>
+      <div><span>自动成片保存</span><strong>${format(m.albumSaved,m.albumBase)}</strong><small>成功保存 / 进入授权窗口</small></div>
+    </div><p class="footnote">模拟样本，仅用于核对埋点口径。</p>
+    <div class="actions">${button("全部事件","filter-logs",{value:"all",cls:s.logFilter === "all" ? "active" : "quiet"})}${button("仅建议事件","filter-logs",{value:"services",cls:s.logFilter === "services" ? "active" : "quiet"})}</div>
+    <div class="event-log">${recent.map(eventRow).join("") || '<p>本次暂无事件</p>'}</div>`);
+  }
+  if (s.modal === "delete") return modal("删除已保存相册？", `<p class="sheet-copy">删除后，车机相册将移除此成品。</p><div class="actions sheet-footer">${button("返回","close-modal",{cls:"quiet"})}${button("确认删除","delete-album",{cls:"danger"})}</div>`);
+  return "";
+}
+
+function render() {
+  const festival = s.modal === "festival";
+  const firstFestival = festival && !app.querySelector(".festival-card");
+  const service = serviceLayer();
+  const serviceDialog = service && parked();
+  const firstService = serviceDialog && !app.querySelector(".service-dialog");
+  const pageClass = s.page === "album" ? "album-view" : s.page === "service" ? "nav-view" : "home-view";
+  const lock = s.modal || serviceDialog ? "inert" : "";
+  const parkedHome = s.page === "home" && parked();
+  const page = parkedHome ? "" : s.page === "home" ? homePage() : s.page === "service" ? navigationPage() : albumPage();
+  const choosing = Boolean(serviceDialog && !s.featureClarification && s.advice?.search && !s.advice.outcome);
+  const listOffset = choosing && app.querySelector(".search-result-list")?.scrollTop;
+  startup.present({ visible: parkedHome, blocked: Boolean(lock), festival, choosing, temperature: s.cabinTemp,
+    trackName: s.track?.name, paused: player.paused });
+  app.innerHTML = `<main class="cockpit state-${e(s.vehicle)}${parkedHome ? " startup-shell" : s.page === "service" ? " navigation-shell" : ""}">
+    ${parkedHome ? "" : topBar()}
+    <div class="assistant" id="assistant" data-state="idle">
+      <button class="assistant-avatar" type="button" data-action="assistant-input" aria-label="和车内助手说话" title="和车内助手说话"><span></span></button>
+      <p id="cockpit-transcript" class="cockpit-transcript" hidden><span></span><b></b></p>
+    </div>
+    <div class="cockpit-stage">
+      ${parkedHome ? "" : `<div class="cockpit-view ${pageClass}" ${lock}>${page}
+        ${s.page === "home" || (s.page === "service" && s.track) ? playerCard() : ""}
+      </div>`}
+      ${service}${festival ? festivalPopup() : ""}${activeModal()}
+    </div>
+    ${parkedHome ? "" : `<div class="dock-shell" ${lock}>${cockpitDock()}</div>`}
+  </main>`;
+  const scene = document.querySelector("#cockpit-scene");
+  if (scene) paintCockpitScene(scene, s.vehicle === "driving", data.cockpit.vehicles);
+  const junction = app.querySelector("#scene-canvas");
+  if (junction) paintNavigationScene(junction, navigationInfo().guidance?.turn);
+  if (firstFestival) app.querySelector(".festival-stack")?.focus({ preventScroll: true });
+  if (choosing) {
+    if (firstService) app.querySelector(".service-modal")?.focus({ preventScroll: true });
+    const list = app.querySelector(".search-result-list");
+    if (list && listOffset) list.scrollTop = listOffset;
+    list?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
+  } else if (firstService) app.querySelector(".service-header button")?.focus({ preventScroll: true });
+  drawMap();
+  if (s.page==="album") {
+    fitAlbumPhoto();
+    app.querySelector(".thumb-item.active")?.scrollIntoView({block:"nearest"});
+  }
+  refreshDevices();
+  if (s.advice?.item.dialogue && service && (parked() || !speechOutput)) markDialogueDelivered(s.advice, "ui");
+}
+
+async function startSearch(category, text) {
+  if (!parked() || !(category in data.searchLabels)) return;
+  s.featureClarification = null;
+  await simulateSpeech({ service: category, text: text || data.catalog.defaultQueries[category], intent: "explicit" });
+}
+
+function cloudControls() {
+  const state = s.cloudState;
+  const notices = {
+    checking: "正在检查本机配置…",
+    file: "请双击「打开真实设备演示.command」使用云端语音。",
+    missing: "双击「配置云端语音.command」填入 MiniMax 中国站密钥，再检查配置。",
+    error: "本机服务不可用或版本过旧，请重新启动真实设备演示。",
+    ready: enabled("help") ? "本次演示将向 MiniMax 发送短段语音用于转写、必要对话文字用于餐厅判断、助手回复文本用于生成语音。请先征得同乘人同意。" :
+      "主动帮助未开启。仅将下一句语音发送至 MiniMax 转写，不发送闲聊文字。请先征得同乘人同意。",
+  };
+  const action = s.cloudSpeech ? button("停止云端处理", "cloud-stop", {cls:"quiet"})
+    : state === "ready" ? button(enabled("help") ? "同意云端处理" : "同意单次转写", "cloud-start", {cls:"primary"})
+    : ["missing","error"].includes(state) ? button("检查配置", "cloud-check", {cls:"quiet"}) : "";
+  return `<div class="permission-row"><span class="round-icon">${icon("mic")}</span><div><h3>MiniMax 语音与闲聊</h3><p>${e(notices[state])}</p></div>${action}</div>`;
+}
+
+async function checkSpeechConfig() {
+  const session = s;
+  let state = "file";
+  if (devices.local) {
+    try {
+      const response = await fetch("/device/health", {cache:"no-store",signal:AbortSignal.timeout(3500)});
+      const health = await response.json();
+      state = !response.ok || health.speech_mode !== "asr-1.0" || health.tts_mode !== "speech-2.8-turbo" ? "error"
+        : health.speech_configured ? "ready" : "missing";
+    } catch { state = "error"; }
+  }
+  if (s !== session) return;
+  s.cloudState = state;
+  if (s.modal === "permissions") render();
+}
+
+function startVoiceInput() {
+  if (!audioSafe()) return;
+  if (!s.cloudSpeech) {
+    if (parked()) void runAction("open-permissions");
+    else setToast("请驻车后在设置中同意云端处理");
+    return;
+  }
+  if (!enabled("help")) {
+    s.explicitVoiceActive = true;
+    clearTimeout(s.explicitVoiceTimer);
+    s.explicitVoiceTimer = setTimeout(() => { stopExplicitVoice(); refreshDevices(); }, 22000);
+  }
+  syncDevices(true);
+  void devices.unlock();
+  setToast("请说话");
+}
+
+function setServiceProvider(provider) {
+  if (provider === s.serviceProvider || (provider !== "sample" && (provider !== "live" || !songkranServices.available))) return;
+  closeAdvice("provider_changed");
+  clearCabinDialogue();
+  s.featureClarification = null;
+  s.serviceProvider = provider;
+  s.requestSequence++;
+}
+
+async function runAction(action, value, keyboard = false) {
+  if (!["connect-live", "assistant-input"].includes(action)) void devices.unlock();
+  switch (action) {
+    case "cloud-check":
+      await checkSpeechConfig();
+      return;
+    case "cloud-start":
+      if (!parked() || s.modal !== "permissions" || s.cloudState !== "ready") return;
+      clearCabinDialogue();
+      s.cloudSpeech = true;
+      s.modal = "";
+      startVoiceInput();
+      break;
+    case "cloud-stop":
+      s.cloudSpeech = false;
+      stopVoice();
+      s.requestSequence++;
+      s.featureClarification = null;
+      clearCabinDialogue();
+      stopExplicitVoice();
+      s.liveSpeech = "";
+      break;
+    case "connect-live":
+      syncDevices(true);
+      void devices.unlock();
+      void checkSpeechConfig();
+      return;
+    case "assistant-input": startVoiceInput(); return;
+    case "startup-apps": s.modal = "apps"; break;
+    case "startup-audio": s.modal = "startup-audio"; break;
+    case "startup-unavailable":
+      setToast(value === "打开收音机" ? "收音机为演示占位" : value + "为演示占位");
+      return;
+    case "page":
+      if (s.modal === "apps") s.modal = "";
+      if (value === "album") openAlbum();
+      else {
+        s.page = value;
+        s.routeOverview = false;
+      }
+      break;
+    case "route-overview":
+      if (s.page === "service" && parked()) s.routeOverview = !s.routeOverview;
+      break;
+    case "read-route": {
+      if (s.page !== "service" || !audioSafe()) return;
+      const { target, guidance, summary } = navigationInfo();
+      const turn = guidance ? guidance.distanceM + "米后向" + (guidance.turn === "left" ? "左" : "右") + "进入" + guidance.road + "。" : "";
+      const message = "前往" + target + "。" + turn + summary.replace(" · ", "，");
+      if (!say(message)) setToast(message);
+      return;
+    }
+    case "leave-album": s.page = s.albumReturnPage; s.frameIndex = null; break;
+    case "open-permissions":
+      if (parked()) {
+        if (s.modal === "festival") stopVoice();
+        s.modal = "permissions";
+        void checkSpeechConfig();
+        event("purpose_intro_shown", { payload: { displayed: true } });
+      } else setToast("驻车后可调整用途授权。");
+      break;
+    case "skip-permissions":
+      event("purpose_decision", { payload: { decision: "reject" } });
+      s.modal = "";
+      break;
+    case "greeting-audio":
+      if (s.modal === "festival") speak(data.festival.welcomeAudio);
+      return;
+    case "dismiss-welcome":
+      dismissGreeting();
+      break;
+    case "dismiss-companion":
+      s.companionDismissed = true;
+      break;
+    case "festival-shortcut": {
+      if (s.modal !== "festival" || !parked()) return;
+      const shortcut = festivalShortcuts.find(item => (item.caseId || item.label) === value);
+      if (!shortcut) return;
+      if (shortcut.answer) { answerFestivalQuestion(shortcut.answer); break; }
+      const example = data.cases.find(item => item.id === shortcut.caseId);
+      if (!example) return;
+      stopVoice();
+      s.modal = "";
+      s.selectedCase = shortcut.caseId;
+      s.currentMoment = { ...example, text: shortcut.label, intent: "explicit" };
+      await simulateSpeech(s.currentMoment);
+      break;
+    }
+    case "temperature":
+      s.cabinTemp = Math.max(16, Math.min(32, s.cabinTemp + Number(value)));
+      break;
+    case "volume":
+      s.mediaVolume = Math.max(0, Math.min(100, s.mediaVolume + Number(value)));
+      refreshVolume();
+      break;
+    case "purpose-change": {
+      const [key, next] = value.split(":");
+      event("purpose_decision", { purpose: key, payload: { decision: next } });
+      updatePurpose(key, next);
+      break;
+    }
+    case "vehicle":
+      if (["tools", "options"].includes(s.modal)) s.modal = "";
+      setVehicle(value);
+      if (value === "unknown") { s.modal = ""; setToast("车况未知，暂停驻车交互与主动播报。"); }
+      break;
+    case "audio":
+      s.sound = !s.sound;
+      if (!s.sound) stopVoice();
+      break;
+    case "start-search":
+      if (s.modal === "apps") { s.modal = ""; render(); }
+      await startSearch(value);
+      break;
+    case "change-provider": setServiceProvider(value); break;
+    case "quick-navigate":
+      if (parked() && selectSearchResult(value, null, true)) {
+        stopVoice();
+        await confirmService();
+      }
+      return;
+    case "select-search-result":
+      if (!parked()) break;
+      selectSearchResult(value);
+      render();
+      if (keyboard) app.querySelector('[data-action="select-search-result"][aria-pressed="true"]')?.focus({ preventScroll: true });
+      return;
+    case "simulate":
+      s.modal = "";
+      s.currentMoment = data.cases.find(x => x.id === s.selectedCase);
+      if (s.currentMoment?.turns) {
+        const session = s;
+        const replay = ++s.cabinReplay;
+        const { turns } = s.currentMoment;
+        if (s.advice && !s.advice.outcome) closeAdvice("cancel");
+        clearCabinDialogue();
+        for (const turn of turns) {
+          if (s !== session || session.cabinReplay !== replay || !enabled("help")) return;
+          s.currentMoment = turn;
+          render();
+          await handleVoice(turn.text);
+          if (turn !== turns.at(-1)) await new Promise(resolve => setTimeout(resolve, 600));
+        }
+        return;
+      }
+      if (s.currentMoment?.catalogExample) {
+        if (s.serviceProvider === "sample") {
+          if (/^(带孩子|换一个)/.test(s.currentMoment.text) && s.advice?.tool.catalogQuery?.category !== "activity") {
+            setToast("请先模拟「去宋干节活动」，再补充条件。");
+          } else if (s.currentMoment.id === "catalog-festival-music" && s.advice?.tool.catalogQuery?.category !== "music") {
+            await simulateSpeech({ ...s.currentMoment, service: "music", intent: "explicit" });
+          } else await handleVoice(s.currentMoment.text, { explicit: true });
+        } else setToast("请在异常场景中切换到预置服务。");
+      } else await simulateSpeech(s.currentMoment);
+      render();
+      if (s.advice && !s.advice.outcome) document.querySelector(".search-results, .voice-card")?.scrollIntoView({ block: "nearest" });
+      return;
+    case "confirm": await confirmService(); return;
+    case "retry": await confirmService(true); return;
+    case "reject": closeAdvice("reject"); break;
+    case "ignore-advice": closeAdvice("no_response"); break;
+    case "feature-clarification": await resolveFeatureClarification(value === "accept"); return;
+    case "close-advice": closeAdvice("cancel"); break;
+    case "clarify": await changeTarget(value); break;
+    case "change-target": await changeTarget(); break;
+    case "route-detail": if (parked() && s.advice) s.advice.viewDetail = !s.advice.viewDetail; break;
+    case "road-signal": trackRoad(value); break;
+    case "toggle-player":
+      if (player.paused) await player.play().catch(() => setToast("播放器无法开始播放"));
+      else player.pause();
+      break;
+    case "album-view":
+      s.frameIndex = null;
+      if (value === "saved" && s.saved) s.albumView = "saved";
+      if (value === "preview") { s.albumView = "preview"; compileAlbum(); }
+      break;
+    case "album-return": if(parked() && s.page==="album") { setVehicle("return"); openAlbum(); } break;
+    case "crop": adjustPhoto("ratio",value); break;
+    case "grid": s.grid=!s.grid; break;
+    case "restore": adjustPhoto(); break;
+    case "look": adjustPhoto("look",value); break;
+    case "photo-mode": s.photoMode=value; break;
+    case "toggle-candidate": togglePhoto(value); break;
+    case "generate-four": await generateFour(); return;
+    case "edit-frame":
+      if (parked()) { s.frameIndex=Number(value); if (s.photoMode==="四格") s.photoMode="调色"; }
+      break;
+    case "replace-frame":
+      editSlot(s.frameIndex, "replace", value); break;
+    case "apply-caption":
+      editSlot(s.frameIndex, "edit-caption", document.querySelector("#caption-edit").value.trim()); break;
+    case "remove-caption":
+      editSlot(s.frameIndex, "remove-caption"); break;
+    case "remove-frame":
+      editSlot(s.frameIndex, "remove-frame"); s.frameIndex = null; break;
+    case "save-album": saveAlbum(); break;
+    case "request-delete": if (parked() && s.saved) s.modal = "delete"; break;
+    case "delete-album":
+      if (!parked()) break;
+      try {
+        localStorage.removeItem(storageKey);
+        if(localStorage.getItem(storageKey)!==null) throw new Error("delete_failed");
+        s.saved = null; s.albumView = "preview"; s.modal = "";
+      } catch { setToast("车机相册未能删除"); }
+      break;
+    case "scenario-options": s.modal = "options"; break;
+    case "fail-save": s.failSave = !s.failSave; break;
+    case "reboard":
+      if (!parked()) { setToast("请先切到驻车，再模拟上车。"); }
+      else if (!showGreeting()) {
+        s.modal = "";
+        setToast(s.greeted ? (acceptance ? "今天已送达节日祝福。" : "本次演示已送达节日祝福。") : "当前不满足节日邀请条件。");
+      }
+      break;
+    case "logs": s.modal = "logs"; break;
+    case "filter-logs": s.logFilter = value; break;
+    case "close-modal": s.modal = ""; captureStage(); break;
+    case "reset":
+      clearCabinDialogue();
+      clearTimeout(toastTimer);
+      clearTimeout(captionTimer);
+      clearTimeout(s.adviceTimer);
+      clearTimeout(s.explicitVoiceTimer);
+      stopVoice(); player.pause();
+      devices.stop();
+      s = initialState(s.greeted);
+      syncDevices();
+      break;
+    default: return;
+  }
+  render();
+}
+
+app.addEventListener("click", eventObject => {
+  const el = eventObject.target.closest("button[data-action]");
+  if (!el || el.disabled) return;
+  void runAction(el.dataset.action, el.dataset.value, eventObject.detail === 0);
+});
+
+startup.addEventListener("startup-action", eventObject => {
+  if (startup.hidden || startup.inert) return;
+  const { action, value } = eventObject.detail;
+  if (action === "startup-play") {
+    void (s.track ? runAction("toggle-player", "") : runAction("start-search", "music"));
+  } else void runAction(action, value);
+});
+
+app.addEventListener("input", ({target})=>{
+  if (!target.dataset.adjust) return;
+  adjustPhoto(target.dataset.adjust, Number(target.value));
+  target.parentElement.querySelector("output").textContent=target.value;
+});
+app.addEventListener("change", evt => {
+  if(evt.target.dataset.adjust) { render(); return; }
+  const el = evt.target;
+  if (el.id === "demo-case") s.selectedCase = el.value;
+  else if (el.id === "demo-service-provider") {
+    setServiceProvider(el.value);
+    render();
+  } else if (el.id === "demo-network") {
+    s.network = el.value === "online";
+    s.requestSequence++;
+  }
+  else if (el.id === "demo-priority") {
+    s.priority = el.value;
+    if (!audioSafe()) { stopVoice(); devices.cancelSpeech(); }
+  } else if (el.id === "demo-source" && el.value !== s.source) {
+    s.source = el.value;
+    s.purposeRevision.album++;
+    s.capture.clear();
+    s.liveFrames.clear();
+    s.livePhoto = null;
+    s.selectedPhotos.clear();
+    s.albumSelectionTouched = false;
+    s.photoMode = "调色";
+    s.albumOutput = "";
+    s.draft = null;
+    s.albumEverOpened = false;
+    s.albumError = "";
+    closeCaptureWindow("source_changed");
+    syncDevices(true);
+    render();
+  } else if (el.id === "demo-profile" && !s.albumEverOpened) {
+    s.profile = el.value;
+  }
+});
+document.addEventListener("keydown", evt => {
+  if (evt.key === "Escape") {
+    if (s.modal) {
+      dismissGreeting();
+      s.modal = "";
+      captureStage();
+    } else if (s.featureClarification) {
+      void resolveFeatureClarification(false);
+      return;
+    } else if (s.advice && (!s.advice.outcome || s.advice.outcome === "failed")) closeAdvice("reject");
+    else return;
+    render();
+  }
+  if (!testTools || evt.repeat || evt.target.matches?.("input, textarea, select")) return;
+  if (evt.key === "F2") {
+    evt.preventDefault();
+    dismissGreeting();
+    s.modal = s.modal === "tools" ? "" : "tools";
+    render();
+  }
+});
+function fitCockpit() {
+  const widthScale = cockpitViewport.clientWidth / cockpitFrame.offsetWidth;
+  const heightScale = cockpitViewport.clientHeight / cockpitFrame.offsetHeight;
+  cockpitFrame.style.setProperty("--cockpit-scale", Math.min(1, .96 * Math.min(widthScale, heightScale)));
+}
+new ResizeObserver(fitCockpit).observe(cockpitViewport);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearCabinDialogue();
+    devices.cancelSpeech();
+    stopVoice();
+  }
+});
+fitCockpit();
+if (albumDemo) {
+  s.source = "sample";
+  s.purpose.help = "off";
+  s.greeted = true;
+  captureStage();
+  setVehicle("driving");
+  setVehicle("return");
+  openAlbum();
+} else showGreeting();
+refreshVolume();
+render();
+syncDevices();
