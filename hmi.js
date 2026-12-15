@@ -9,10 +9,12 @@ const voice = document.querySelector("#voice");
 const player = document.querySelector("#player");
 const query = new URLSearchParams(location.search);
 const acceptance = query.get("mode") === "acceptance";
-const albumDemo = !acceptance && query.get("album") === "sample";
-const storageKey = "songkran-demo-album-v1" + (albumDemo ? "-sample" : "");
+const openAlbumOnLoad = !acceptance && ["family", "sample"].includes(query.get("album"));
+const storageKey = "songkran-demo-album-v1";
+const oldSampleStorageKey = storageKey + "-sample";
 const festivalShortcuts = acceptance ? data.festival.shortcuts : data.festival.demoShortcuts;
-const multiTurn = query.get("intent") !== "single";
+const singleTurn = query.get("intent") === "single";
+const rulesOnly = query.get("intent") === "rules" || singleTurn;
 const testTools = query.get("tools") === "1";
 const stageNames = { departure: "出发", outbound: "途中", return: "回程" };
 const vehicleNames = { parked: "驻车", driving: "行车", unknown: "车况未知" };
@@ -26,12 +28,20 @@ const e = escapeHtml;
 
 function readAlbum() {
   try {
-    const value = JSON.parse(localStorage.getItem(storageKey) || "null");
+    const stored = localStorage.getItem(storageKey);
+    const previousSample = !acceptance && stored === null ? localStorage.getItem(oldSampleStorageKey) : null;
+    const value = JSON.parse(stored ?? previousSample ?? "null");
     if (!Array.isArray(value?.slots)) return null;
     for (const slot of value.slots) {
       if (slot.caption_state === "matched_quote" && /[\u0E00-\u0E7F]/.test(slot.caption)) {
         slot.caption = data.assets[slot.id]?.quote || "";
       }
+    }
+    if (previousSample !== null) {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(value));
+        localStorage.removeItem(oldSampleStorageKey);
+      } catch { /* Keep the previous copy if storage is full. */ }
     }
     return value;
   } catch {
@@ -42,25 +52,25 @@ function readAlbum() {
 function initialState(greeted = false) {
   return {
     sessionId: "demo-" + (crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(3)), n => n.toString(36)).join("-")),
-    page: albumDemo ? "album" : "home", albumReturnPage: "home", frameIndex: null, modal: "", vehicle: "parked", stage: "departure",
-    sound: true, priority: "free", network: true, greeted: greeted || albumDemo, companionDismissed: false,
+    page: openAlbumOnLoad ? "album" : "home", albumReturnPage: "home", frameIndex: null, browsingPhotoId: null, modal: "", vehicle: "parked", stage: "departure",
+    sound: true, priority: "free", network: true, greeted: greeted || openAlbumOnLoad, companionDismissed: false,
     cabinTemp: data.cockpit.cabinTemp, mediaVolume: data.cockpit.mediaVolume,
     market: query.get("market") ?? data.festival.market,
     trialEligible: query.has("eligible") ? query.get("eligible") === "1" : data.trial.eligible,
     localDate: query.get("date") ?? data.festival.localDate, albumWindow: null,
     serviceProvider: songkranServices.available && query.get("services") === "live" && !acceptance ? "live" : "sample",
-    purpose: { help: acceptance || albumDemo ? "off" : "on", album: acceptance || albumDemo ? "off" : "on" }, purposeRevision: { help: 0, album: 0 },
+    purpose: { help: acceptance ? "off" : "on", album: acceptance ? "off" : "on" }, purposeRevision: { help: 0, album: 0 },
     activeRoute: data.navigation.original, navTask: data.navigation.taskId, place: null, routeOverview: false,
     selectedCase: data.defaults.caseId, profile: data.defaults.albumProfile,
-    capture: new Set(albumDemo ? data.albumProfiles[data.defaults.albumProfile] : []), draft: null, albumError: "",
-    saved: readAlbum(), source: albumDemo ? "sample" : "live", liveFrames: new Map(), livePhoto: null,
+    capture: new Set(), draft: null, albumError: "",
+    saved: readAlbum(), source: "live", liveFrames: new Map(), livePhoto: null,
     takingPhoto: false, liveSpeech: "", photoSequence: 0, failSave: false, albumEverOpened: false, albumSavedThisTrip: false,
     events: [], advice: null, counter: 0, seen: new Set(), toast: "", logFilter: "all",
     currentMoment: null, track: null, voiceCaption: "", requestSequence: 0, albumView: "preview",
     cabinTopic: null, cabinSequence: 0, cabinReplay: 0, featureClarification: null,
     routeGeometry: null, livePartial: "", liveListening: false, adviceTimer: null, lastHighlight: null, selectedPhotos: new Set(),
     explicitVoiceActive: false, explicitVoiceTimer: null, cloudSpeech: false, cloudState: "checking",
-    autoStartCloudSpeech: !acceptance && !albumDemo,
+    autoStartCloudSpeech: !acceptance && !openAlbumOnLoad,
     albumSelectionTouched: false, albumOutput: "", albumExporting: false,
     photoMode: "调色", grid: false,
 
@@ -78,8 +88,8 @@ let replyUrl = null;
 const enabled = purpose => s.purpose[purpose] === "on";
 const parked = () => s.vehicle === "parked";
 const audioSafe = () => s.vehicle !== "unknown" && s.priority === "free";
-const canBrowseAlbum = () => albumDemo || parked();
-const canUseAlbumDraft = () => albumDemo || (parked() && s.stage === "return" && s.purpose.album !== "revoked");
+const canBrowseAlbum = () => !acceptance || parked();
+const canUseAlbumDraft = () => !acceptance || (parked() && s.stage === "return" && s.purpose.album !== "revoked");
 const canPreview = () => canUseAlbumDraft() && s.draft?.length > 0;
 
 function photoAsset(id) {
@@ -354,7 +364,6 @@ function answerFestivalQuestion(answer) {
 }
 
 function captureStage() {
-  if (albumDemo) return;
   if (!enabled("album") || s.vehicle === "unknown") return;
   if (s.source === "sample" && s.modal === "options") return;
   if (s.source === "live" && (!devices.cameraReady || s.takingPhoto)) return;
@@ -387,12 +396,14 @@ function albumSlot(id) {
 }
 
 function candidateIds() {
-  return [...s.capture].filter(id => {
+  const captured = [...s.capture].filter(id => {
     const asset = photoAsset(id);
     if (!asset || (asset.session_id && asset.session_id !== s.sessionId)
         || (asset.purpose && asset.purpose !== "album") || asset.window === "paused") return false;
     return s.source === "sample" || (asset.session === s.sessionId && asset.purpose === "album");
   });
+  if (acceptance) return captured;
+  return [...new Set([...captured.reverse(), ...data.albumProfiles[data.defaults.albumProfile]])];
 }
 
 function addLiveCandidate(frame, stage, kind, revision) {
@@ -416,7 +427,11 @@ function addLiveCandidate(frame, stage, kind, revision) {
     s.liveFrames.set(id, asset);
     s.capture.add(id);
     event("album_highlight_candidate", { purpose: "album", payload: { stage, source: kind } });
-    if (!s.albumSelectionTouched && !s.albumSavedThisTrip && !s.albumExporting && !(s.page === "album" && s.draft?.length)) s.draft = null;
+    if (acceptance && !s.albumSelectionTouched && !s.albumSavedThisTrip && !s.albumExporting && !(s.page === "album" && s.draft?.length)) s.draft = null;
+    if (!acceptance && asset.manual && s.page === "album" && !s.albumExporting) {
+      s.albumView = "preview";
+      s.browsingPhotoId = id;
+    }
     return true;
   }
   return false;
@@ -445,7 +460,7 @@ async function takeLivePhoto(manual, kind = manual ? "manual" : "highlight", sam
     if (!frame) return;
     const kept = addLiveCandidate(frame, stage, kind, revision);
     if (manual && kept) {
-      const caption = "已拍下，回程驻车后可查看";
+      const caption = acceptance ? "已拍下，回程驻车后可查看" : "照片已加入家庭相册";
       setToast(caption);
       if (!speechOutput) speak("camera-shot", caption);
     } else if (manual) setToast("本次候选已满，请先保存或删除候选。");
@@ -462,7 +477,7 @@ async function takeLivePhoto(manual, kind = manual ? "manual" : "highlight", sam
 }
 
 function detectVisualHighlight() {
-  if (!enabled("album") || s.source !== "live" || s.vehicle === "unknown" || s.takingPhoto || s.albumSavedThisTrip) return;
+  if (!enabled("album") || s.source !== "live" || s.vehicle === "unknown" || s.takingPhoto || (acceptance && s.albumSavedThisTrip)) return;
   if (s.lastHighlight && performance.now() - s.lastHighlight.timestamp < data.timing.highlightPeriodMs) return;
   const alreadyKept = [...s.liveFrames.values()].filter(frame => frame.kind === "highlight" && frame.fingerprint).slice(-8);
   const frame = devices.highlight(s.lastHighlight, data.albumMinQuality, alreadyKept);
@@ -472,7 +487,7 @@ function detectVisualHighlight() {
 }
 
 function compileAlbum() {
-  if (!canUseAlbumDraft() || (!albumDemo && s.purpose.album === "off") || s.draft !== null || s.takingPhoto) return;
+  if (!canUseAlbumDraft() || (acceptance && s.purpose.album === "off") || s.draft !== null || s.takingPhoto) return;
   const ranked = candidateIds().sort((a, b) => photoAsset(b).quality - photoAsset(a).quality);
   const events = new Set();
   const eligible = ranked.filter(id => {
@@ -501,6 +516,7 @@ function togglePhoto(id) {
   s.draft = s.draft.filter(slot => s.selectedPhotos.has(slot.id));
   if (s.selectedPhotos.has(id)) s.draft.push(albumSlot(id));
   s.frameIndex = Math.max(0, s.draft.findIndex(slot => slot.id === id));
+  s.browsingPhotoId = !acceptance && !s.selectedPhotos.has(id) ? id : null;
   s.photoMode = "调色";
   s.albumOutput = "";
 }
@@ -521,6 +537,7 @@ async function generateFour() {
     if (s !== session || s.purposeRevision.album !== revision || !canUseAlbumDraft() || !selection.every(id => s.selectedPhotos.has(id))) return;
     s.draft = slots;
     s.photoMode = "四格";
+    s.browsingPhotoId = null;
     s.albumOutput = output;
     event("album_collage_generated", { purpose: "album", payload: { candidate_count: 4, output_type: "photo_grid" } });
   } catch {
@@ -551,7 +568,7 @@ function setVehicle(mode) {
     if (mode === "driving" && s.stage === "departure") s.stage = "outbound";
   }
   if (!parked()) {
-    if (!albumDemo) {
+    if (acceptance) {
       if (s.page === "album") s.page = s.albumReturnPage;
       s.frameIndex = null;
     }
@@ -572,7 +589,6 @@ function setVehicle(mode) {
 
 function updatePurpose(kind, next) {
   if (!(kind in s.purpose)) return;
-  if (albumDemo && kind === "album") return;
   if (next === "on" && !parked() && s.purpose[kind] !== "paused") return;
   if (s.purpose[kind] === next) return;
   s.purpose[kind] = next;
@@ -607,6 +623,8 @@ function updatePurpose(kind, next) {
       s.draft = null;
       s.albumError = "";
       s.frameIndex = null;
+      s.browsingPhotoId = null;
+      if (!acceptance) compileAlbum();
     }
     if (next === "on") {
       captureStage();
@@ -1201,7 +1219,7 @@ function editSlot(index, action, value) {
   s.albumSelectionTouched = true;
   s.albumOutput = "";
   if (action === "replace") {
-    if (!s.capture.has(value) || !photoAsset(value) || s.draft.some(item => item.id === value)) return;
+    if (!candidateIds().includes(value) || s.draft.some(item => item.id === value)) return;
     s.draft[index] = albumSlot(value);
   }
   if (action === "remove-frame") s.draft.splice(index, 1);
@@ -1227,6 +1245,7 @@ function saveAlbum() {
     s.saved = readback;
     s.photoMode = s.albumOutput ? "四格" : "调色";
     s.frameIndex = 0;
+    s.browsingPhotoId = null;
     s.albumView = "saved";
     s.albumSavedThisTrip = true;
     s.albumError = "";
@@ -1282,10 +1301,6 @@ const button = (label, action, options = {}) => {
     (symbol ? icon(symbol) : "") + '<span>' + e(label) + '</span></button>';
 };
 
-function sampleAlbumLink(label, cls = "quiet") {
-  return `<a class="button ${cls}" href="?album=sample" target="_blank" rel="noopener" aria-label="${label}" title="${label}">${icon("album")}<span>${label}</span></a>`;
-}
-
 function topBar() {
   const f = data.festival;
   if (s.page === "service") return `<header class="topbar nav-status">
@@ -1329,7 +1344,7 @@ function cockpitDock() {
       ${link("首页", "home", "home")}
       ${link("导航", "service", "service")}
       ${button("音乐", "start-search", { value: "music", symbol: "music", title: "音乐", cls: "dock-link", attrs: `aria-label="音乐"${parked() ? "" : " disabled"}` })}
-      ${!parked() && !acceptance && !albumDemo ? sampleAlbumLink("示例相册", "dock-link") : link("相册", "album", "album")}
+      ${link("相册", "album", "album")}
       ${button("设置", "open-permissions", { symbol: "settings", title: "设置", cls: "dock-link", attrs: `aria-label="设置"${parked() ? "" : " disabled"}` })}
     </nav>
     <div class="cabin-temp" aria-label="座舱温度">
@@ -1636,17 +1651,18 @@ function albumPage() {
   const ids = saved ? slots.map(slot=>slot.id) : canUseAlbumDraft() ? candidateIds() : [];
   const output = saved ? saved.output : s.albumOutput;
   if (!slots[s.frameIndex]) s.frameIndex=0;
-  const slot = slots[s.frameIndex];
+  const browsing = !saved && ids.includes(s.browsingPhotoId);
+  const slot = browsing ? albumSlot(s.browsingPhotoId) : slots[s.frameIndex];
   const asset = slot && frameFor(slot);
   const edit = slot?.edit || {};
-  const mode = output && s.photoMode === "四格" ? "四格" : saved ? "照片" : s.photoMode === "四格" ? "调色" : s.photoMode;
-  const collage = mode === "四格";
+  const collage = !browsing && Boolean(output) && s.photoMode === "四格";
+  const mode = collage ? "四格" : saved || browsing ? "照片" : s.photoMode === "四格" ? "调色" : s.photoMode;
   const tab = (name, action, active, cls) => `<button class="${cls} ${active?"active":""}" aria-pressed="${!!active}" data-action="${action}" data-value="${name}">${name}</button>`;
   const header = `<header class="app-header">
-    <button class="header-back" data-action="leave-album" aria-label="返回">${icon("back")}${albumDemo ? "示例相册" : "家庭相册"}</button>
+    <button class="header-back" data-action="leave-album" aria-label="返回">${icon("back")}家庭相册</button>
     <span class="header-center">${e(saved?.trip || data.festival.trip)} · ${e(saved?.date || s.localDate)}</span>
-    <div class="actions">${!albumDemo && !acceptance ? sampleAlbumLink("查看示例相册") : ""}
-    ${button(albumDemo ? "示例照片" : "本次候选","album-view",{value:"preview",cls:saved?"":"active"})}
+    <div class="actions">${!acceptance && enabled("album") && s.source === "live" ? button("拍一张","album-photo",{cls:"quiet"}) : ""}
+    ${button(acceptance ? "本次候选" : "全部照片","album-view",{value:"preview",cls:saved?"":"active"})}
     ${s.saved ? button("已保存","album-view",{value:"saved",cls:saved?"active":""}) : ""}</div></header>`;
   if (!ids.length) return header + `<section class="album-empty">${icon("album")}
     <h2>${s.stage==="return"?"本次没有可用照片":"回程驻车后可预览"}</h2>
@@ -1658,15 +1674,15 @@ function albumPage() {
     if (!frame) return "";
     const selected=i>=0;
     return `<div class="thumb-item ${id===slot?.id?"active":""}">
-      <button class="thumb-photo" data-action="${selected?"edit-frame":"toggle-candidate"}" data-value="${selected?i:e(id)}" aria-label="${e(frame.title)}">
-      <img src="${e(frame.image)}" style="filter:${e(photoFilter(slots[i]?.edit))}" alt=""><span class="thumb-tag">${stageNames[frame.stage]} · ${e(frame.time)}</span></button>
+      <button class="thumb-photo" data-action="${selected ? "edit-frame" : acceptance ? "toggle-candidate" : "browse-photo"}" data-value="${selected ? i : e(id)}" aria-label="${e(frame.title)}">
+      <img src="${e(frame.image)}" style="filter:${e(photoFilter(slots[i]?.edit))}" alt=""><span class="thumb-tag">${acceptance ? stageNames[frame.stage] : data.assets[id] ? "示例" : "实拍"} · ${e(frame.time)}</span></button>
       ${saved?"":`<button class="candidate-tile" aria-pressed="${selected}" aria-label="${selected?"移出":"加入"}${e(frame.title)}" data-action="toggle-candidate" data-value="${e(id)}">${selected?i+1:"+"}</button>`}</div>`;
   }).join("");
-  const controls = !saved && asset && !collage;
+  const controls = !saved && !browsing && asset && !collage;
   const toolbar = controls ? `<div class="tool-group">${Object.keys(ratios).map(r=>tab(r,"crop",(edit.ratio||"原图")===r,"ratio-btn")).join("")}</div>
-    <div class="tool-group">${tab("网格","grid",s.grid,"ratio-btn")}${tab("还原","restore",false,"tool-btn")}</div>` : `<strong>${collage?"家庭四格":saved?"已保存照片":"请从左侧加入照片"}</strong>`;
+    <div class="tool-group">${tab("网格","grid",s.grid,"ratio-btn")}${tab("还原","restore",false,"tool-btn")}</div>` : `<strong>${collage ? "家庭四格" : saved ? "已保存照片" : browsing ? "照片预览" : "请从左侧加入照片"}</strong>`;
   const preview = collage ? `<div class="collage-output"><img src="${e(output)}" alt="宋干节家庭四格成片"></div>` : asset ? `<div class="photo-surface">
-    <img id="album-photo" src="${e(asset.image)}" style="filter:${e(photoFilter(edit))}" alt="${e(asset.title)}">
+    <img id="album-photo" src="${e(asset.image)}" data-crop-ratio="${cropRatio(edit) || ""}" style="filter:${e(photoFilter(edit))}" alt="${e(asset.title)}">
     ${controls && s.grid?'<div class="crop-grid"><i class="corner c-tl"></i><i class="corner c-tr"></i><i class="corner c-bl"></i><i class="corner c-br"></i></div>':""}
     <div class="photo-watermark"><div class="wm-left"><span class="wm-loc">${e(slot.caption || asset.title)}</span><span class="wm-meta">${e(asset.time)} · ${stageNames[asset.stage]}</span></div><div class="wm-brand">${e(data.festival.title)}</div></div></div>` : "";
   const filters = asset && !saved && mode==="调色" ? `<h3 class="section-head">照片滤镜</h3><div class="filter-grid">
@@ -1677,7 +1693,7 @@ function albumPage() {
     <div class="panel-title">${saved?"共":"已选"} ${slots.length} / 4</div></aside>
     <section class="center-col"><div class="canvas-toolbar">${toolbar}</div><div class="canvas-frame">${preview}</div>
     <div class="film">${slots.map((item,i)=>`<button data-action="edit-frame" data-value="${i}" class="sub-btn" aria-pressed="${!collage&&item===slot}">${i+1}　${e(frameFor(item)?.title)}</button>`).join("")}</div></section>
-    <aside class="glass-panel right-panel"><div class="mode-tabs">${[...(saved?["照片"]:["调色","配文与换图"]),...(output?["四格"]:[])].map(m=>tab(m,"photo-mode",mode===m,"mode-tab")).join("")}</div>
+    <aside class="glass-panel right-panel"><div class="mode-tabs">${[...(saved || browsing ? ["照片"] : ["调色","配文与换图"]),...(output ? ["四格"] : [])].map(m=>tab(m,"photo-mode",mode===m,"mode-tab")).join("")}</div>
       ${filters || (controls && mode==="配文与换图"?frameEditor(slot):`<p>${collage?"四格已生成":e(slot?.caption || asset?.title || "还没有选择照片")}</p>`)}
       <div class="album-primary">${s.albumError&&!saved?`<p role="alert" class="warning">${e(s.albumError)}</p>`:""}
       ${output?`<a class="button quiet" download="宋干节家庭四格.jpg" href="${e(output)}">下载四格</a>`:""}
@@ -1689,9 +1705,8 @@ function albumPage() {
 function fitAlbumPhoto() {
   const img = app.querySelector("#album-photo");
   if (!img) return;
-  const slot=(s.albumView==="saved"?s.saved.slots:s.draft)[s.frameIndex];
   function fit() {
-    const ratio=cropRatio(slot?.edit)||img.naturalWidth/img.naturalHeight;
+    const ratio=Number(img.dataset.cropRatio)||img.naturalWidth/img.naturalHeight;
     const surface=img.parentElement, box=surface.parentElement;
     const w=Math.min(box.clientWidth,box.clientHeight*ratio);
     surface.style.width=w+"px";
@@ -2036,7 +2051,6 @@ function activeModal() {
     ${button("找餐厅", "start-search", { value:"restaurant", cls:"quiet", symbol:"place" })}
     ${button("找活动", "start-search", { value:"activity", cls:"quiet", symbol:"place" })}
     ${button("家庭相册", "page", { value:"album", cls:"quiet", symbol:"album" })}
-    ${!acceptance && !albumDemo ? sampleAlbumLink("示例相册") : ""}
     ${button("音乐", "start-search", { value:"music", cls:"quiet", symbol:"music" })}
   </div>`);
   if (s.modal === "startup-audio") return modal("媒体音量", `<div class="volume-sheet">
@@ -2051,7 +2065,7 @@ function activeModal() {
      ${cloudControls()}
      ${Object.entries(purposeLabels).map(([key,label]) => {
        const current = s.purpose[key], on = current === "on";
-       return `<div class="permission-row"><span class="round-icon ${key === "album" ? "violet" : ""}">${icon(key === "album" ? "album" : "mic")}</span><div><h3>${label}</h3><p>${key === "album" ? "音视频用于挑选行程高光，回程驻车后预览。" : "音频用于判断是否需要路况、导航或音乐帮助。"}</p><small id="purpose-${key === "album" ? "camera" : "mic"}-state"></small></div><div class="permission-actions">${button(on ? "暂停" : current === "paused" ? "恢复" : "开启", "purpose-change", {value:key + ":" + (on ? "paused" : "on"), cls:on ? "quiet" : "primary"})}${["on","paused"].includes(current) ? button("撤回","purpose-change",{value:key + ":revoked",cls:"quiet"}) : ""}</div></div>`;
+       return `<div class="permission-row"><span class="round-icon ${key === "album" ? "violet" : ""}">${icon(key === "album" ? "album" : "mic")}</span><div><h3>${label}</h3><p>${key === "album" ? (acceptance ? "音视频用于挑选行程高光，回程驻车后预览。" : "相机授权后，拍下的照片会直接出现在家庭相册中。") : "音频用于判断是否需要路况、导航或音乐帮助。"}</p><small id="purpose-${key === "album" ? "camera" : "mic"}-state"></small></div><div class="permission-actions">${button(on ? "暂停" : current === "paused" ? "恢复" : "开启", "purpose-change", {value:key + ":" + (on ? "paused" : "on"), cls:on ? "quiet" : "primary"})}${["on","paused"].includes(current) ? button("撤回","purpose-change",{value:key + ":revoked",cls:"quiet"}) : ""}</div></div>`;
      }).join("")}
      <p class="footnote">${acceptance ? "验收模式默认关闭两项用途。" : "默认开启两项演示用途。"}首次使用真实设备时需在浏览器允许访问。</p>
      <div class="actions">${button("重新连接语音与相机", "connect-live", {cls:"quiet"})}
@@ -2265,7 +2279,7 @@ async function runAction(action, value, keyboard = false) {
       if (!say(message)) setToast(message);
       return;
     }
-    case "leave-album": s.page = s.albumReturnPage; s.frameIndex = null; break;
+    case "leave-album": s.page = s.albumReturnPage; s.frameIndex = null; s.browsingPhotoId = null; break;
     case "open-permissions":
       if (parked()) {
         if (s.modal === "festival") stopVoice();
@@ -2386,6 +2400,7 @@ async function runAction(action, value, keyboard = false) {
       break;
     case "album-view":
       s.frameIndex = null;
+      s.browsingPhotoId = null;
       if (value === "saved" && s.saved) s.albumView = "saved";
       if (value === "preview") { s.albumView = "preview"; compileAlbum(); }
       break;
@@ -2394,12 +2409,27 @@ async function runAction(action, value, keyboard = false) {
     case "grid": s.grid=!s.grid; break;
     case "restore": adjustPhoto(); break;
     case "look": adjustPhoto("look",value); break;
-    case "photo-mode": s.photoMode=value; break;
+    case "photo-mode":
+      if (value === "四格") s.browsingPhotoId = null;
+      s.photoMode = value;
+      break;
     case "toggle-candidate": togglePhoto(value); break;
     case "generate-four": await generateFour(); return;
     case "edit-frame":
-      if (canBrowseAlbum()) { s.frameIndex=Number(value); if (s.photoMode==="四格") s.photoMode="调色"; }
+      if (canBrowseAlbum()) {
+        s.browsingPhotoId = null;
+        s.frameIndex = Number(value);
+        if (s.photoMode === "四格") s.photoMode = "调色";
+      }
       break;
+    case "browse-photo":
+      if (s.page === "album" && canUseAlbumDraft() && s.albumView === "preview" && candidateIds().includes(value)) {
+        s.browsingPhotoId = value;
+      }
+      break;
+    case "album-photo":
+      if (!acceptance && s.page === "album") await takeLivePhoto(true);
+      return;
     case "replace-frame":
       editSlot(s.frameIndex, "replace", value); break;
     case "apply-caption":
@@ -2440,7 +2470,7 @@ async function runAction(action, value, keyboard = false) {
       stopVoice(); player.pause();
       devices.stop();
       s = initialState(s.greeted);
-      if (albumDemo) openAlbum();
+      if (openAlbumOnLoad) openAlbum();
       s.autoStartCloudSpeech = autoStartCloudSpeech && s.autoStartCloudSpeech;
       syncDevices();
       if (s.autoStartCloudSpeech && devices.local) void checkSpeechConfig();
@@ -2484,7 +2514,7 @@ app.addEventListener("change", evt => {
   else if (el.id === "demo-priority") {
     s.priority = el.value;
     if (!audioSafe()) { stopVoice(); devices.cancelSpeech(); }
-  } else if (el.id === "demo-source" && !albumDemo && el.value !== s.source) {
+  } else if (el.id === "demo-source" && el.value !== s.source) {
     s.source = el.value;
     s.purposeRevision.album++;
     s.capture.clear();
@@ -2495,10 +2525,12 @@ app.addEventListener("change", evt => {
     s.photoMode = "调色";
     s.albumOutput = "";
     s.draft = null;
+    s.browsingPhotoId = null;
     s.albumEverOpened = false;
     s.albumError = "";
     closeCaptureWindow("source_changed");
     syncDevices(true);
+    if (s.page === "album") compileAlbum();
     render();
   } else if (el.id === "demo-profile" && !s.albumEverOpened) {
     s.profile = el.value;
@@ -2539,7 +2571,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 fitCockpit();
-if (albumDemo) openAlbum();
+if (openAlbumOnLoad) openAlbum();
 else showGreeting();
 refreshVolume();
 render();
