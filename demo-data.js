@@ -313,8 +313,20 @@ window.SongkranMockData = {
     ]
   },
   "voicePlaybackText": {
-    "welcome": "宋干节快乐，祝您和家人一路平安。",
-    "camera-shot": "照片已拍好",
+    "welcome": "宋干节快乐！祝您和家人一路平安，玩得开心。",
+    "festival-customs": "宋干节，人们会为佛像沐浴，向长辈手上轻洒清水，送上新年祝福。",
+    "festival-food": "可以尝尝泰式凉饭，米饭浸在茉莉花香的凉水里，配上几碟小菜。",
+    "camera-shot": "照片拍好啦。",
+    "traffic": "要查一下前方路况吗？",
+    "traffic-result": "当前路段拥堵，预计多用十二分钟。",
+    "reroute": "前方拥堵。北门有一条备选路线，要换吗？",
+    "route-result": "已切换到北门绕行，等待驶入新路线。",
+    "clearup": "你指的是餐厅还是宋干节活动地点？",
+    "activity": "帮您找到了附近的活动，要开始导航吗？",
+    "restaurant": "帮您找到了附近的餐厅，要开始导航吗？",
+    "restaurant2": "给您换了一家餐厅，要开始导航吗？",
+    "place-result": "已为您启动导航。",
+    "music": "找到几首适合播放的音乐，要听哪一首？",
     "unavailable": "当前没有可用结果，原车机服务仍可继续使用。",
     "failed": "当前执行失败，可以重试。"
   },

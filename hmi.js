@@ -59,6 +59,7 @@ function initialState(greeted = false) {
     cabinTopic: null, cabinSequence: 0, cabinReplay: 0, featureClarification: null,
     routeGeometry: null, livePartial: "", liveListening: false, adviceTimer: null, lastHighlight: null, selectedPhotos: new Set(),
     explicitVoiceActive: false, explicitVoiceTimer: null, cloudSpeech: false, cloudState: "checking",
+    autoStartCloudSpeech: !acceptance && !albumDemo,
     albumSelectionTouched: false, albumOutput: "", albumExporting: false,
     photoMode: "调色", grid: false,
 
@@ -125,6 +126,7 @@ const devices = new LiveDevices({
       speech_timeout: "云端转写超时",
       speech_disconnected: "转写连接已断开",
     };
+    s.autoStartCloudSpeech = false;
     s.cloudSpeech = false;
     stopVoice();
     clearCabinDialogue();
@@ -193,30 +195,44 @@ function finishVoice(token) {
   if (s.advice?.item.dialogue && document.querySelector(".compact-advice")) markDialogueDelivered(s.advice, "ui");
 }
 
-function speak(asset, transcript) {
+function speak(asset, transcript, onStart) {
   if (!asset || !s.sound || !audioSafe()) return;
   stopVoice();
   const token = speechToken;
   const filename = asset.split("/").at(-1).replace(/\.m4a$/, "");
-  speechOutput = { token, source: "recorded", text: transcript || data.voicePlaybackText[filename] || "" };
+  speechOutput = { token, source: "recorded", text: data.voicePlaybackText[filename] || transcript || "" };
   refreshTranscript();
   voice.src = asset.includes("/") ? asset : "assets/" + asset + ".m4a";
   refreshVolume();
   const restore = () => finishVoice(token);
   voice.onended = restore;
   voice.onerror = restore;
+  if (onStart) {
+    voice.onplaying = () => {
+      voice.onplaying = null;
+      if (token === speechToken) onStart();
+    };
+  }
   voice.play().catch(restore);
 }
 
 function browserReply(message, onStart, token) {
-  if (!window.speechSynthesis) {
+  const preset = Object.entries(data.voicePlaybackText).find(([, text]) => text === message);
+  if (preset) {
+    speak(preset[0], message, onStart);
+    return true;
+  }
+  const chineseVoice = window.speechSynthesis?.getVoices().find(item =>
+    item.localService && /^zh(?:[-_]CN)?$/i.test(item.lang) &&
+    /Tingting|婷婷|Xiaoxiao|晓晓|Huihui|慧慧/i.test(item.name));
+  if (!chineseVoice) {
     finishVoice(token);
     return false;
   }
   const utterance = new SpeechSynthesisUtterance(message);
   utterance.lang = "zh-CN";
-  const chineseVoice = speechSynthesis.getVoices().find(item => /^zh[-_]CN/i.test(item.lang));
-  if (chineseVoice) utterance.voice = chineseVoice;
+  utterance.voice = chineseVoice;
+  utterance.rate = 0.95;
   speakingGenerated = true;
   speechOutput = { token, source: "tts", text: message };
   refreshTranscript();
@@ -293,7 +309,7 @@ function stopVoice() {
   }
   speakingGenerated = false;
   voice.pause();
-  voice.onended = voice.onerror = null;
+  voice.onended = voice.onerror = voice.onplaying = null;
   if (replyUrl) {
     URL.revokeObjectURL(replyUrl);
     replyUrl = null;
@@ -556,6 +572,7 @@ function updatePurpose(kind, next) {
   s.purposeRevision[kind]++;
   event("mode_state_changed", { purpose: kind, payload: { processing_state: next } });
   if (kind === "help" && next !== "on") {
+    s.autoStartCloudSpeech = false;
     s.cloudSpeech = false;
     clearCabinDialogue();
     s.featureClarification = null;
@@ -903,8 +920,8 @@ function speakAdvice(a) {
     }
     return;
   }
-  if (tool.provider) say(tool.prompt);
-  else speak(tool.voice, tool.prompt);
+  if (tool.voice && !tool.provider) speak(tool.voice, tool.prompt);
+  else say(tool.prompt);
 }
 
 function changeAdviceTool(a, next, announce = true) {
@@ -1098,8 +1115,10 @@ async function confirmService(retry = false, snapshot) {
     }
     s.voiceCaption = a.result;
     setToast(a.result);
-    if (tool.provider && tool.type !== "music") say(a.result);
-    else if (tool.resultVoice) speak(tool.resultVoice, a.result);
+    if (tool.type !== "music") {
+      if (tool.resultVoice && !tool.provider) speak(tool.resultVoice, a.result);
+      else say(a.result);
+    }
   } catch (error) {
     restorePlayback(a);
     if (s.advice !== a || a.outcome) return;
@@ -2124,7 +2143,8 @@ function cloudControls() {
     file: "请双击「打开真实设备演示.command」使用云端语音。",
     missing: "双击「配置云端语音.command」填入 MiniMax 中国站密钥，再检查配置。",
     error: "本机服务不可用或版本过旧，请重新启动真实设备演示。",
-    ready: enabled("help") ? "本次演示将向 MiniMax 发送短段语音用于转写、必要对话文字用于餐厅判断、助手回复文本用于生成语音。请先征得同乘人同意。" :
+    ready: enabled("help") ? (s.cloudSpeech ? "当前使用 MiniMax 转写语音、判断餐厅需求并生成中文女声回复。可随时停止。" :
+      "开启后，MiniMax 将转写语音、判断餐厅需求并生成语音回复。请先征得同乘人同意。") :
       "主动帮助未开启。仅将下一句语音发送至 MiniMax 转写，不发送闲聊文字。请先征得同乘人同意。",
   };
   const action = s.cloudSpeech ? button("停止云端处理", "cloud-stop", {cls:"quiet"})
@@ -2146,6 +2166,11 @@ async function checkSpeechConfig() {
   }
   if (s !== session) return;
   s.cloudState = state;
+  if (state === "ready" && s.autoStartCloudSpeech && enabled("help") && !s.cloudSpeech) {
+    s.cloudSpeech = true;
+    syncDevices();
+    if (navigator.userActivation?.hasBeenActive) void devices.unlock();
+  }
   if (s.modal === "permissions") render();
 }
 
@@ -2189,6 +2214,7 @@ async function runAction(action, value, keyboard = false) {
       startVoiceInput();
       break;
     case "cloud-stop":
+      s.autoStartCloudSpeech = false;
       s.cloudSpeech = false;
       stopVoice();
       s.requestSequence++;
@@ -2392,7 +2418,8 @@ async function runAction(action, value, keyboard = false) {
     case "logs": s.modal = "logs"; break;
     case "filter-logs": s.logFilter = value; break;
     case "close-modal": s.modal = ""; captureStage(); break;
-    case "reset":
+    case "reset": {
+      const autoStartCloudSpeech = s.autoStartCloudSpeech;
       clearCabinDialogue();
       clearTimeout(toastTimer);
       clearTimeout(captionTimer);
@@ -2401,8 +2428,11 @@ async function runAction(action, value, keyboard = false) {
       stopVoice(); player.pause();
       devices.stop();
       s = initialState(s.greeted);
+      s.autoStartCloudSpeech = autoStartCloudSpeech && s.autoStartCloudSpeech;
       syncDevices();
+      if (s.autoStartCloudSpeech && devices.local) void checkSpeechConfig();
       break;
+    }
     default: return;
   }
   render();
@@ -2508,3 +2538,4 @@ if (albumDemo) {
 refreshVolume();
 render();
 syncDevices();
+if (s.autoStartCloudSpeech && devices.local) void checkSpeechConfig();
