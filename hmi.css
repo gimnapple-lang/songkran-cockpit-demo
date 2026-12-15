@@ -596,7 +596,7 @@ p.warning { color: var(--danger); }
 
 .sheet { width: min(100%, 620px); }
 .sheet-copy { margin-bottom: 13px; color: var(--text-secondary); line-height: 1.55; }
-.app-shortcuts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.app-shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 8px; }
 .app-shortcuts .button { min-height: 80px; flex-direction: column; padding: 8px; }
 .app-shortcuts .icon { width: 36px; height: 36px; padding: 8px; border-radius: var(--control-radius); background: #ffffff14; }
 .volume-sheet { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
