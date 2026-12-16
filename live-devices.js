@@ -20,7 +20,7 @@ function resemblesPlayback(text, playback) {
 }
 
 class LiveDevices {
-  constructor({ changed, heard, partial, speaking, context, outputAudio, interrupt, isAssistantCall, singleTurn, normalize, speechError, gesture, frameObserved, canListen }) {
+  constructor({ changed, heard, partial, speaking, context, outputAudio, interrupt, isAssistantCall, singleTurn, normalize, speechError, gesture, frameObserved, canListen, voiceGateway }) {
     this.changed = changed;
     this.heard = heard;
     this.partial = partial;
@@ -40,6 +40,9 @@ class LiveDevices {
     this.utteranceSequence = 0;
     this.canListen = canListen;
     this.local = location.protocol === "http:" && location.hostname === "127.0.0.1";
+    const access = new URLSearchParams(location.hash?.slice(1)).get("eva") || "";
+    this.remoteVoice = location.protocol === "https:" && /^https:\/\/[a-z0-9.-]+(?::[0-9]+)?$/i.test(voiceGateway)
+      && /^[a-zA-Z0-9_-]{32,128}$/.test(access) ? { origin: voiceGateway, access } : null;
     this.video = document.querySelector("#camera-source");
     this.media = { camera: {}, mic: {} };
     this.want = { camera: false, mic: false };
@@ -54,6 +57,16 @@ class LiveDevices {
       this.report("camera", "已连接");
     });
     window.addEventListener("pagehide", () => this.stop());
+  }
+
+  get speechAvailable() {
+    return this.local || Boolean(this.remoteVoice);
+  }
+
+  voiceFetch(path, options = {}) {
+    if (!this.remoteVoice) return fetch(path, options);
+    const { origin, access } = this.remoteVoice;
+    return fetch(origin + path, { ...options, headers: { ...options.headers, Authorization: "Bearer " + access } });
   }
 
   report(device, message) {
@@ -78,8 +91,8 @@ class LiveDevices {
 
   async connect(kind) {
     const device = this.media[kind];
-    if (kind === "mic" && !this.local) {
-      this.report("mic", "请用真实设备入口");
+    if (kind === "mic" && !this.speechAvailable) {
+      this.report("mic", "请用支持语音的演示链接");
       return;
     }
     if (device.pending || device.stream || !this.want[kind]) return;
@@ -278,7 +291,10 @@ class LiveDevices {
   }
 
   startStream(input) {
-    const socket = new WebSocket("ws://" + location.host + "/device/speech");
+    const socket = this.remoteVoice
+      ? new WebSocket(this.remoteVoice.origin.replace(/^https:/, "wss:") + "/device/speech",
+        ["eva", "eva." + this.remoteVoice.access])
+      : new WebSocket("ws://" + location.host + "/device/speech");
     const stream = this.processing = { input, socket };
     const fail = code => {
       if (this.processing !== stream) return;

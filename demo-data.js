@@ -4,6 +4,7 @@ const templeGarment = "(?:短裤|短裙|背心|吊带)";
 window.SongkranMockData = {
   "assistant": {
     "name": "EVA",
+    "voiceGateway": "https://songkran-eva-voice.vercel.app",
     "callPrefix": /^(?:(?:你好|嗨|嘿)[\s，、。,.!！]*)?(?:e[\s.]*v[\s.]*a(?![a-z0-9])|伊娃|依娃|艾娃)(?!的|说过|刚才说|昨天说)/i,
     "acknowledgement": "我在，您说。",
     "followupMs": 10000

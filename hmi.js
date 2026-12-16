@@ -101,6 +101,7 @@ function frameFor(slot) {
 }
 
 const devices = new LiveDevices({
+  voiceGateway: data.assistant.voiceGateway,
   changed: () => { captureStage(); refreshDevices(); },
   heard: (text, info) => handleVoice(text, info),
   partial: text => {
@@ -212,7 +213,7 @@ function finishVoice(token) {
 function say(message, onStart) {
   if (!s.sound || !audioSafe() || document.hidden) return false;
   stopVoice();
-  if (!devices.local || !s.cloudSpeech || !s.network || message.length > 360) {
+  if (!devices.speechAvailable || !s.cloudSpeech || !s.network || message.length > 360) {
     setToast(message);
     return false;
   }
@@ -231,7 +232,7 @@ function say(message, onStart) {
   };
   void (async () => {
     try {
-      const response = await fetch("/device/tts", {
+      const response = await devices.voiceFetch("/device/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: message }),
@@ -850,10 +851,10 @@ async function inferCabinIntent(topic, request) {
     if (baseline.intent === "wait" && topic.addressed) return { intent: "chat", engine: "local_rules", confidence: 1 };
     return { ...baseline, engine: "local_rules" };
   }
-  if (!s.cloudSpeech || !devices.local || !s.network) return null;
+  if (!s.cloudSpeech || !devices.speechAvailable || !s.network) return null;
   const turns = topic.turns.map(turn => ({ id: turn.id, text: turn.cues.useful.slice(0, 200) })).filter(turn => turn.text);
   if (!turns.length) return null;
-  const response = await fetch("/device/dialogue", {
+  const response = await devices.voiceFetch("/device/dialogue", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ turns, context: { navigation: Boolean(s.navTask),
       playback: Boolean(s.track && !player.paused), ...(topic.addressed ? { addressed: true } : {}) } }),
@@ -2286,7 +2287,7 @@ function refreshDevices() {
   if (cameraState) cameraState.textContent = devices.status.camera;
   const festivalVoiceStatus = document.querySelector("#festival-voice-status");
   if (festivalVoiceStatus) {
-    festivalVoiceStatus.textContent = !devices.local ? "本机设备演示支持语音"
+    festivalVoiceStatus.textContent = !devices.speechAvailable ? "请用支持语音的演示链接"
       : devices.status.mic.startsWith("正在监听") ? "正在监听，可直接说"
       : devices.status.mic === "请允许浏览器访问" ? "请允许浏览器访问麦克风"
       : "点助手头像启用语音，可直接说出上面的问句";
@@ -2476,9 +2477,12 @@ function cloudControls() {
   const state = s.cloudState;
   const notices = {
     checking: "正在检查本机配置…",
-    file: "请双击「打开真实设备演示.command」使用云端语音。",
-    missing: "双击「配置云端语音.command」填入 MiniMax 中国站密钥，再检查配置。",
-    error: "本机服务不可用或版本过旧，请重新启动真实设备演示。",
+    file: "请使用支持语音的演示链接或本机真实设备入口。",
+    access: "当前链接的语音权限已失效，请使用有效的 EVA 语音链接。",
+    missing: devices.remoteVoice ? "云端服务尚未配置 MiniMax。" :
+      "双击「配置云端语音.command」填入 MiniMax 中国站密钥，再检查配置。",
+    error: devices.remoteVoice ? "语音服务暂不可用，可以重新检查配置。" :
+      "本机服务不可用或版本过旧，请重新启动真实设备演示。",
     ready: enabled("help") ? (s.cloudSpeech ? "当前使用 MiniMax 转写语音、判断隐式服务需求并生成中文女声回复。可随时停止。" :
       "开启后，MiniMax 将转写语音、判断餐厅需求并生成语音回复。请先征得同乘人同意。") :
       "主动帮助未开启。仅将下一句语音发送至 MiniMax 转写，不发送闲聊文字。请先征得同乘人同意。",
@@ -2493,11 +2497,13 @@ function cloudControls() {
 async function checkSpeechConfig() {
   const session = s;
   let state = "file";
-  if (devices.local) {
+  if (devices.speechAvailable) {
     try {
-      const response = await fetch("/device/health", {cache:"no-store",signal:AbortSignal.timeout(3500)});
+      const timeoutMs = devices.remoteVoice ? 8000 : 3500;
+      const response = await devices.voiceFetch("/device/health", {cache:"no-store",signal:AbortSignal.timeout(timeoutMs)});
       const health = await response.json();
-      state = !response.ok || health.speech_mode !== "asr-1.0" || health.tts_mode !== "speech-2.8-turbo" ? "error"
+      state = response.status === 403 && devices.remoteVoice ? "access"
+        : !response.ok || health.speech_mode !== "asr-1.0" || health.tts_mode !== "speech-2.8-turbo" ? "error"
         : health.speech_configured ? "ready" : "missing";
     } catch { state = "error"; }
   }
@@ -2776,7 +2782,7 @@ async function runAction(action, value, keyboard = false) {
       if (openAlbumOnLoad) openAlbum();
       s.autoStartCloudSpeech = autoStartCloudSpeech && s.autoStartCloudSpeech;
       syncDevices();
-      if (s.autoStartCloudSpeech && devices.local) void checkSpeechConfig();
+      if (s.autoStartCloudSpeech && devices.speechAvailable) void checkSpeechConfig();
       break;
     }
     default: return;
@@ -2880,7 +2886,7 @@ if (openAlbumOnLoad) openAlbum();
 refreshVolume();
 render();
 syncDevices();
-if (s.autoStartCloudSpeech && devices.local) {
+if (s.autoStartCloudSpeech && devices.speechAvailable) {
   const session = s;
   void checkSpeechConfig().then(() => {
     if (s === session && initialGreeting && s.modal === "festival" && s.cloudSpeech && !speechOutput) {
