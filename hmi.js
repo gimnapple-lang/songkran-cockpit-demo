@@ -70,6 +70,7 @@ function initialState(greeted = false) {
     cabinTopic: null, cabinSequence: 0, cabinReplay: 0, featureClarification: null,
     routeGeometry: null, livePartial: "", liveListening: false, adviceTimer: null, lastHighlight: null, selectedPhotos: new Set(),
     explicitVoiceActive: false, explicitVoiceTimer: null, cloudSpeech: false, cloudState: "checking",
+    nameAttentionUntil: 0,
     autoStartCloudSpeech: !acceptance && !openAlbumOnLoad,
     albumSelectionTouched: false, albumOutput: "", albumExporting: false,
     photoMode: "调色", grid: false,
@@ -82,7 +83,6 @@ let speechToken = 0;
 let toastTimer;
 let captionTimer;
 let speechOutput = null;
-let speakingGenerated = false;
 let replyRequest = null;
 let replyUrl = null;
 const enabled = purpose => s.purpose[purpose] === "on";
@@ -110,16 +110,7 @@ const devices = new LiveDevices({
   },
   speaking: active => { s.liveListening = active; refreshTranscript(); },
   singleTurn: () => s.explicitVoiceActive,
-  pauseOutput: output => {
-    if (speechOutput !== output) return;
-    if (output.source === "tts") window.speechSynthesis?.pause();
-    else voice.pause();
-  },
-  resumeOutput: output => {
-    if (!output || speechOutput !== output || !audioSafe() || document.hidden) return;
-    if (output.source === "tts") window.speechSynthesis?.resume();
-    else voice.play().catch(() => finishVoice(output.token));
-  },
+  isAssistantCall: text => data.assistant.callPrefix.test(text),
   outputAudio: () => speechOutput?.pending ? null : speechOutput,
   interrupt: output => {
     if (speechOutput !== output || !audioSafe()) return false;
@@ -139,18 +130,29 @@ const devices = new LiveDevices({
       speech_timeout: "云端转写超时",
       speech_disconnected: "转写连接已断开",
     };
+    const reason = reasons[code] || "云端转写暂不可用";
+    if (enabled("help") && s.cloudSpeech && [
+      "speech_timeout", "speech_disconnected", "speech_unavailable", "speech_protocol", "invalid_audio", "speech_limit",
+    ].includes(code)) {
+      clearCabinDialogue();
+      s.nameAttentionUntil = 0;
+      devices.report("mic", reason + "，继续监听");
+      setToast(reason + "，可以再说一次");
+      render();
+      return;
+    }
     s.autoStartCloudSpeech = false;
     s.cloudSpeech = false;
     stopVoice();
     clearCabinDialogue();
     stopExplicitVoice();
-    const reason = reasons[code] || "云端转写暂不可用";
     devices.report("mic", reason);
     setToast(reason + "，请在设置中重新启用");
     if (s.modal === "permissions") render();
   },
   context: () => ({ session: s, helpRevision: s.purposeRevision.help, advice: s.advice, revision: s.advice?.revision,
-    delivered: s.advice?.delivered, navTask: s.navTask }),
+    delivered: s.advice?.delivered, navTask: s.navTask, modal: s.modal, clarification: s.featureClarification,
+    clarificationDelivered: s.featureClarification?.delivered, nameAttentionUntil: s.nameAttentionUntil }),
   gesture: () => takeLivePhoto(true, "gesture"),
   frameObserved: () => detectVisualHighlight(),
   canListen: () => s.cloudSpeech && (enabled("help") || s.explicitVoiceActive) && audioSafe() && !document.hidden,
@@ -163,6 +165,7 @@ function syncDevices(retry = false) {
 
 function stopExplicitVoice() {
   clearTimeout(s.explicitVoiceTimer);
+  s.nameAttentionUntil = 0;
   if (!enabled("help")) s.cloudSpeech = false;
   s.explicitVoiceActive = false;
   syncDevices();
@@ -202,74 +205,30 @@ function finishVoice(token) {
     replyUrl = null;
   }
   speechOutput = null;
-  speakingGenerated = false;
   refreshVolume();
   refreshTranscript();
-  if (s.advice?.item.dialogue && document.querySelector(".compact-advice")) markDialogueDelivered(s.advice, "ui");
-}
-
-function speak(asset, transcript, onStart) {
-  if (!asset || !s.sound || !audioSafe()) return;
-  stopVoice();
-  const token = speechToken;
-  const filename = asset.split("/").at(-1).replace(/\.m4a$/, "");
-  speechOutput = { token, source: "recorded", text: data.voicePlaybackText[filename] || transcript || "" };
-  refreshTranscript();
-  voice.src = asset.includes("/") ? asset : "assets/" + asset + ".m4a";
-  refreshVolume();
-  const restore = () => finishVoice(token);
-  voice.onended = restore;
-  voice.onerror = restore;
-  if (onStart) {
-    voice.onplaying = () => {
-      voice.onplaying = null;
-      if (token === speechToken) onStart();
-    };
-  }
-  voice.play().catch(restore);
-}
-
-function browserReply(message, onStart, token) {
-  const preset = Object.entries(data.voicePlaybackText).find(([, text]) => text === message);
-  if (preset) {
-    speak(preset[0], message, onStart);
-    return true;
-  }
-  const chineseVoice = window.speechSynthesis?.getVoices().find(item =>
-    item.localService && /^zh(?:[-_]CN)?$/i.test(item.lang) &&
-    /Tingting|婷婷|Xiaoxiao|晓晓|Huihui|慧慧/i.test(item.name));
-  if (!chineseVoice) {
-    finishVoice(token);
-    return false;
-  }
-  const utterance = new SpeechSynthesisUtterance(message);
-  utterance.lang = "zh-CN";
-  utterance.voice = chineseVoice;
-  utterance.rate = 0.95;
-  speakingGenerated = true;
-  speechOutput = { token, source: "tts", text: message };
-  refreshTranscript();
-  utterance.onstart = () => { if (token === speechToken) onStart?.(); };
-  utterance.onend = () => finishVoice(token);
-  utterance.onerror = () => finishVoice(token);
-  refreshVolume();
-  speechSynthesis.speak(utterance);
-  return true;
 }
 
 function say(message, onStart) {
-  if (!s.sound || !audioSafe()) return false;
+  if (!s.sound || !audioSafe() || document.hidden) return false;
   stopVoice();
-  const token = speechToken;
-  if (!devices.local || !s.cloudSpeech || !s.network || document.hidden || message.length > 360) {
-    return browserReply(message, onStart, token);
+  if (!devices.local || !s.cloudSpeech || !s.network || message.length > 360) {
+    setToast(message);
+    return false;
   }
+  const token = speechToken;
   const controller = new AbortController();
   replyRequest = controller;
   const pending = { token, source: "minimax", text: message, pending: true };
   speechOutput = pending;
   refreshTranscript();
   const current = () => token === speechToken && s.cloudSpeech && s.sound && audioSafe() && !document.hidden;
+  const showSubtitle = () => {
+    if (!current() || speechOutput !== pending) return;
+    finishVoice(token);
+    setToast(message);
+    event("speech_reply_fallback", { purpose: "help", payload: { reason_code: "cloud_reply_unavailable" } });
+  };
   void (async () => {
     try {
       const response = await fetch("/device/tts", {
@@ -288,7 +247,7 @@ function say(message, onStart) {
       replyUrl = URL.createObjectURL(audio);
       voice.src = replyUrl;
       voice.onended = () => finishVoice(token);
-      voice.onerror = null;
+      voice.onerror = showSubtitle;
       await voice.play();
       if (!current()) return;
       pending.pending = false;
@@ -297,13 +256,8 @@ function say(message, onStart) {
       onStart?.();
     } catch {
       if (!current() || controller.signal.aborted) return;
-      if (replyUrl) {
-        URL.revokeObjectURL(replyUrl);
-        replyUrl = null;
-      }
       if (devices.utterance || devices.processing) { finishVoice(token); return; }
-      event("speech_reply_fallback", { purpose: "help", payload: { reason_code: "cloud_reply_unavailable" } });
-      browserReply(message, onStart, token);
+      showSubtitle();
     } finally {
       if (replyRequest === controller) replyRequest = null;
     }
@@ -316,11 +270,6 @@ function stopVoice() {
   replyRequest?.abort();
   replyRequest = null;
   speechOutput = null;
-  if (speakingGenerated) {
-    window.speechSynthesis?.cancel();
-    if (window.speechSynthesis?.paused) window.speechSynthesis.resume();
-  }
-  speakingGenerated = false;
   voice.pause();
   voice.onended = voice.onerror = voice.onplaying = null;
   if (replyUrl) {
@@ -345,7 +294,7 @@ function showGreeting() {
   s.page = "home";
   s.modal = "festival";
   event("trial_invite_shown", { payload: { qualifying: true } });
-  speak(data.festival.welcomeAudio);
+  if (s.cloudSpeech) say(data.festival.welcomeMessage);
   return true;
 }
 
@@ -356,11 +305,44 @@ function dismissGreeting() {
   stopVoice();
 }
 
-function answerFestivalQuestion(answer) {
+async function activateFestivalShortcut(shortcut, text = shortcut?.label) {
+  if (!shortcut || s.modal !== "festival" || !parked() || !audioSafe()) return;
+  const example = shortcut.caseId && data.cases.find(item => item.id === shortcut.caseId);
+  if (!shortcut.answer && !example) return;
   s.modal = "";
   stopVoice();
-  setToast(answer);
-  say(answer);
+  if (shortcut.answer) {
+    setToast(shortcut.answer);
+    say(shortcut.answer);
+  } else {
+    s.selectedCase = shortcut.caseId;
+    s.currentMoment = { ...example, text, intent: "explicit", entry: "festival" };
+    await simulateSpeech(s.currentMoment);
+  }
+}
+
+function festivalVoiceAction(spoken) {
+  const phrase = spoken.replace(/^(?:小艺|车内助手|车机|助手)/, "");
+  if (/^(?:关闭|收起)(?:宋干节|节日)?(?:祝福|弹窗|卡片?)$/.test(phrase)) return { control: "close" };
+  if (/^(?:再(?:听|播|放)(?:一遍|一次)?|听|重播|重放)(?:一下)?(?:宋干节|节日)?祝福$/.test(phrase)) return { control: "replay" };
+  if (/^(?:关闭|收起)万佛节(?:提醒|卡片?)?$/.test(phrase)) return { control: "companion" };
+  const ordinal = phrase.match(/^(?:选|选择|我选)?第([一二三123])(?:个|项|条)(?:吧)?$/);
+  const number = ordinal && (Number(ordinal[1]) || "一二三".indexOf(ordinal[1]) + 1);
+  const exact = festivalShortcuts.find(shortcut => shortcut.label === phrase);
+  if (exact || number) return { shortcut: exact || festivalShortcuts[number - 1] };
+  // Match short requests in the welcome card context without interpreting a conversation about yesterday or a refusal.
+  if (CabinDialogue.cues(phrase).excluded ||
+      /不要|不用|别(?:查|找|放|导航|推荐)|不想去|不想听/.test(phrase)) return null;
+  const festival = /宋干节|泼水节|泰国新年|这个节日/.test(phrase);
+  const topics = {
+    customs: /民俗|习俗|风俗|民俗文化|怎么过/.test(phrase) && (festival || /^(?:想了解|讲讲|介绍|说说|了解)?(?:一下)?(?:民俗|习俗|风俗)(?:吧)?$/.test(phrase)),
+    food: /美食|吃什么|传统食物|传统小吃/.test(phrase) && (festival || /^(?:介绍|说说|推荐|讲讲)?(?:一下)?(?:传统美食|节日美食)(?:吧)?$/.test(phrase)),
+    activity: /活动|广场|哪里能玩水|哪里能泼水/.test(phrase) && (festival || /泼水|^(?:导航去|找|查|看看)?(?:一下)?附近(?:有|的)?(?:什么)?活动/.test(phrase)),
+    traffic: /^(?:帮我|请)?(?:查|看看|了解)(?:一下)?(?:当前|前方)?路况(?:吧)?$/.test(phrase),
+    music: /^(?:帮我|请)?(?:播(?:放)?|放|听|来点)(?:点|首|一首)?(?:宋干节|节日)(?:音乐|歌曲|歌)(?:吧)?$/.test(phrase),
+  };
+  const matches = festivalShortcuts.filter(shortcut => topics[shortcut.voiceTopic || shortcut.caseId]);
+  return matches.length === 1 ? { shortcut: matches[0] } : null;
 }
 
 function captureStage() {
@@ -462,7 +444,7 @@ async function takeLivePhoto(manual, kind = manual ? "manual" : "highlight", sam
     if (manual && kept) {
       const caption = acceptance ? "已拍下，回程驻车后可查看" : "照片已加入家庭相册";
       setToast(caption);
-      if (!speechOutput) speak("camera-shot", caption);
+      if (!speechOutput) say(caption);
     } else if (manual) setToast("本次候选已满，请先保存或删除候选。");
   } catch {
     if (manual && s === active) setToast("取景或拍照失败，请重试。");
@@ -595,7 +577,7 @@ function updatePurpose(kind, next) {
   s.purposeRevision[kind]++;
   event("mode_state_changed", { purpose: kind, payload: { processing_state: next } });
   if (kind === "help" && next !== "on") {
-    s.autoStartCloudSpeech = false;
+    if (next !== "paused" || acceptance) s.autoStartCloudSpeech = false;
     s.cloudSpeech = false;
     clearCabinDialogue();
     s.featureClarification = null;
@@ -632,6 +614,7 @@ function updatePurpose(kind, next) {
     }
   }
   syncDevices();
+  if (kind === "help" && next === "on" && s.autoStartCloudSpeech) void checkSpeechConfig();
 }
 
 function scheduleAdviceExpiry(a, observation = false) {
@@ -662,6 +645,7 @@ function clearCabinDialogue() {
   clearTimeout(topic.timer);
   topic.request?.abort();
   topic.turns = [];
+  if (s.featureClarification?.topic === topic) s.featureClarification = null;
   s.cabinTopic = null;
 }
 
@@ -673,19 +657,56 @@ function scheduleCabinDialogue(topic, delay = data.timing.dialogueQuietMs) {
 function suppressClosedDialogue(advice) {
   if (!advice.item.dialogue || !enabled("help")) return;
   clearCabinDialogue();
-  const topic = { id: advice.item.dialogue, navTask: s.navTask, offered: true, turns: [],
+  suppressDialogueTopic(advice.item.dialogue);
+}
+
+function suppressDialogueTopic(id) {
+  clearCabinDialogue();
+  const topic = { id, navTask: s.navTask, route: s.activeRoute, helpRevision: s.purposeRevision.help,
+    provider: s.serviceProvider, offered: true, turns: [],
     expiresAt: Date.now() + data.timing.dialogueTopicMs };
   s.cabinTopic = topic;
   scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
 }
 
-async function resolveFeatureClarification(accepted) {
+async function resolveFeatureClarification(accepted, followup = "", choice = "") {
   const pending = s.featureClarification;
   s.featureClarification = null;
   if (!pending) return;
-  if (accepted && Date.now() < pending.expiresAt && pending.helpRevision === s.purposeRevision.help &&
+  const valid = Date.now() < pending.expiresAt && pending.helpRevision === s.purposeRevision.help &&
       pending.provider === s.serviceProvider && pending.navTask === s.navTask &&
-      pending.advice === s.advice && pending.revision === s.advice?.revision && audioSafe()) {
+      pending.advice === s.advice && pending.revision === s.advice?.revision && audioSafe();
+  if (pending.topic) {
+    stopVoice();
+    const topic = pending.topic;
+    if (accepted && valid && pending.delivered && currentCabinTopic(topic)) {
+      if (pending.kind === "options") {
+        if (!pending.options.some(option => option.value === choice)) {
+          scheduleCabinDialogue(topic);
+          return render();
+        }
+        topic.acceptedService = choice;
+      }
+      if (pending.kind === "offer") topic.acceptedService = pending.service;
+      if (pending.kind === "reference") topic.confirmedReference = pending.reference;
+      if (pending.kind === "feature") {
+        topic.turns = topic.turns.map(turn => {
+          const hint = data.catalog.featureSpeechCandidate(turn.text);
+          return hint?.tag === pending.tag ? { ...turn, text: hint.corrected, cues: CabinDialogue.cues(hint.corrected) } : turn;
+        });
+      }
+      if (followup) topic.turns.push({ id: ++topic.revision, text: followup, cues: CabinDialogue.cues(followup) });
+      topic.engaged = true;
+      topic.expiresAt = Date.now() + data.timing.dialogueTopicMs;
+      event("intent_decision", { purpose: "help", payload: { reason_code: "dialogue_question_accepted", question_round: topic.questions } });
+      await considerCabinDialogue(topic);
+    } else if (topic === s.cabinTopic) {
+      event("intent_decision", { purpose: "help", payload: {
+        reason_code: valid && !accepted ? "dialogue_question_declined" : "dialogue_question_expired", question_round: topic.questions,
+      } });
+      suppressDialogueTopic(topic.id);
+    }
+  } else if (accepted && valid) {
     stopVoice();
     event("intent_decision", { purpose: "help", payload: { reason_code: "restaurant_feature_clarified" } });
     await handleVoice(pending.corrected, { explicit: pending.explicit });
@@ -723,26 +744,30 @@ function collectCabinTurn(text, info) {
   const fromMic = info.origin === "in_cabin";
   if (topic?.turns.length && topic.fromMic !== fromMic) { clearCabinDialogue(); topic = null; }
   const cues = CabinDialogue.cues(text);
-  const locationReply = topic?.locationQuestion && /当前位置|就找附近|附近就行|这里附近/.test(text);
-  if (info.overlappedPlayback) return cues.food || !!topic;
+  if (info.overlappedPlayback) return CabinDialogue.hasCue(cues) || !!topic;
   if (cues.excluded) {
     if (s.advice?.item.dialogue && !s.advice.outcome) closeAdvice("reject");
     else if (!topic?.offered) clearCabinDialogue();
-    return cues.food || !!topic;
+    return CabinDialogue.hasCue(cues) || !!topic;
   }
-  if (!cues.food && !(topic && (cues.plan || cues.agree || cues.preference || locationReply))) {
+  if (!info.addressed && !topic?.addressed && !CabinDialogue.hasCue(cues) &&
+      !(topic && (cues.plan || cues.agree || cues.preference))) {
     if (topic && !topic.offered) clearCabinDialogue();
     return false;
   }
-  if (topic?.offered || (s.advice?.item.dialogue && !s.advice.outcome)) return true;
+  if (topic?.offered && info.addressed) { clearCabinDialogue(); topic = null; }
+  if (topic?.offered || (s.advice && !s.advice.outcome)) return true;
+  if (singleTurn && topic) { clearCabinDialogue(); topic = null; }
   if (!topic) {
-    topic = { id: ++s.cabinSequence, turns: [], revision: 0, navTask: s.navTask, expiresAt: 0,
-      fromMic };
+    topic = { id: ++s.cabinSequence, turns: [], revision: 0, navTask: s.navTask, route: s.activeRoute,
+      helpRevision: s.purposeRevision.help, provider: s.serviceProvider, expiresAt: 0, fromMic, questions: 0 };
     s.cabinTopic = topic;
   }
   if (info.utteranceId != null && topic.turns.some(turn => turn.utteranceId === info.utteranceId)) return true;
-  if (locationReply) topic.useNearby = true;
-  else topic.turns.push({ id: ++topic.revision, utteranceId: info.utteranceId, text, cues });
+  topic.turns.push({ id: ++topic.revision, utteranceId: info.utteranceId, text, cues });
+  topic.addressed ||= Boolean(info.addressed);
+  topic.inference = null;
+  topic.confirmedReference = null;
   topic.turns = topic.turns.slice(-data.timing.dialogueMaxTurns);
   topic.request?.abort();
   topic.expiresAt = Date.now() + data.timing.dialogueTopicMs;
@@ -750,65 +775,236 @@ function collectCabinTurn(text, info) {
   return true;
 }
 
-async function considerCabinDialogue(topic) {
-  if (s.cabinTopic !== topic || !enabled("help") || topic.navTask !== s.navTask || Date.now() >= topic.expiresAt) {
-    if (s.cabinTopic === topic) clearCabinDialogue();
+function currentCabinTopic(topic) {
+  return s.cabinTopic === topic && enabled("help") && !document.hidden &&
+    topic.navTask === s.navTask && topic.route === s.activeRoute &&
+    topic.helpRevision === s.purposeRevision.help && topic.provider === s.serviceProvider &&
+    Date.now() < topic.expiresAt;
+}
+
+function cabinCanPresent() {
+  return audioSafe() && !document.hidden && (!s.modal || s.modal === "festival") &&
+    !speechOutput && !s.liveListening && !devices.utterance && !devices.processing && (parked() || s.sound);
+}
+
+function askDialogueQuestion(topic, question) {
+  if (topic.questions >= data.timing.dialogueMaxQuestions) {
+    if (topic.engaged || topic.addressed) replyToCabin(topic, "我还没确认好查询条件，这次先不查了。");
+    suppressDialogueTopic(topic.id);
     return;
   }
-  if (topic.offered) { scheduleCabinDialogue(topic, data.timing.dialogueTopicMs); return; }
-  const need = CabinDialogue.structure(topic.turns);
-  if (!need || (topic.locationQuestion && !topic.useNearby)) { scheduleCabinDialogue(topic, data.timing.dialogueTopicMs); return; }
-  if (!audioSafe() || (s.modal && s.modal !== "festival") || document.hidden || speechOutput || s.liveListening || devices.utterance || devices.processing) {
+  topic.questions++;
+  topic.expiresAt = Date.now() + data.timing.dialogueTopicMs;
+  dismissGreeting();
+  const pending = {
+    ...question, topic, expiresAt: topic.expiresAt, delivered: false,
+    helpRevision: topic.helpRevision, provider: topic.provider, navTask: topic.navTask,
+    advice: s.advice, revision: s.advice?.revision,
+  };
+  s.featureClarification = pending;
+  event("intent_decision", { purpose: "help", payload: {
+    allowed: false, reason_code: "dialogue_question_asked", question_kind: question.kind, question_round: topic.questions,
+  } });
+  say(question.prompt, () => {
+    if (s.featureClarification === pending && currentCabinTopic(topic) && audioSafe()) pending.delivered = true;
+  });
+  scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+  render();
+}
+
+function replyToCabin(topic, message) {
+  if (!currentCabinTopic(topic) || !cabinCanPresent() || topic.repliedRevision === topic.revision) return;
+  topic.repliedRevision = topic.revision;
+  dismissGreeting();
+  const speaking = say(message);
+  if (parked() || !speaking) setToast(message);
+  render();
+}
+
+function canCheckCurrentRoute() {
+  return s.navTask === data.navigation.taskId && s.activeRoute === data.navigation.original && !s.place;
+}
+
+async function inferCabinIntent(topic, request) {
+  const latest = topic.turns.at(-1);
+  if (topic.addressed) {
+    const culture = cultureEntry(latest.text);
+    const previous = topic.turns.at(-2);
+    const previousCulture = !culture && previous && cultureEntry(previous.text);
+    const followup = previousCulture?.followup?.test(cultureQuestion(latest.text));
+    if (culture || followup) {
+      return { intent: "chat", engine: "local_rules", confidence: 1,
+        reply: culture ? culture.reply : previousCulture.followupReply };
+    }
+  }
+  const baseline = CabinDialogue.ruleDecision(topic.turns);
+  if (CabinDialogue.unsupported(latest.text)) {
+    return { intent: topic.addressed ? "unsupported" : "wait", engine: "local_rules", confidence: 1 };
+  }
+  const invitation = baseline.intent === "wait" && CabinDialogue.invitation(latest.cues);
+  if (invitation && (invitation !== "reroute" || canCheckCurrentRoute())) {
+    return { intent: invitation, engine: "local_rules", offer: true, confidence: 1,
+      reference: invitation === "reroute" ? "current_navigation" : "none", selection: [latest.id] };
+  }
+  if (!topic.fromMic || rulesOnly || !s.network) {
+    if (baseline.intent === "wait" && topic.addressed) return { intent: "chat", engine: "local_rules", confidence: 1 };
+    return { ...baseline, engine: "local_rules" };
+  }
+  if (!s.cloudSpeech || !devices.local || !s.network) return null;
+  const turns = topic.turns.map(turn => ({ id: turn.id, text: turn.cues.useful.slice(0, 200) })).filter(turn => turn.text);
+  if (!turns.length) return null;
+  const response = await fetch("/device/dialogue", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ turns, context: { navigation: Boolean(s.navTask),
+      playback: Boolean(s.track && !player.paused), ...(topic.addressed ? { addressed: true } : {}) } }),
+    signal: AbortSignal.any([request.signal, AbortSignal.timeout(9000)]),
+  });
+  if (!response.ok) throw new Error("model_unavailable");
+  const decision = await response.json();
+  if (decision.engine !== "minimax") throw new Error("invalid_model_response");
+  return decision;
+}
+
+function cultureQuestion(text) {
+  return text.replace(/[\s，。！？、,.!?：:]/g, "")
+    .replace(/^(?:车内助手|车机|助手)/, "")
+    .replace(/^(?:请问|我?想问(?:一下)?)/, "")
+    .replace(/[呀呢啊]$/, "");
+}
+
+function cultureEntry(text) {
+  const question = cultureQuestion(text);
+  return data.culturalReplies.find(entry => entry.question.test(question));
+}
+
+async function considerCabinDialogue(topic) {
+  if (!currentCabinTopic(topic)) {
+    if (s.cabinTopic === topic) {
+      const wasClarifying = s.featureClarification?.topic === topic;
+      clearCabinDialogue();
+      if (wasClarifying) render();
+    }
+    return;
+  }
+  if (topic.offered || s.featureClarification?.topic === topic || topic.repliedRevision === topic.revision) {
+    scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+    return;
+  }
+  if (!cabinCanPresent()) {
     scheduleCabinDialogue(topic, 250);
+    return;
+  }
+  if (s.advice && !s.advice.outcome) {
+    scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
     return;
   }
   const request = new AbortController();
   topic.request = request;
-  let engine = "local_rules";
   try {
-    if (topic.fromMic) {
-      if (!s.cloudSpeech || !devices.local || !s.network) return;
-      const result = await fetch("/device/dialogue", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ turns: need.turns.map(turn => ({ id: turn.id,
-          text: CabinDialogue.cues(turn.text).useful.slice(0, 200) })).filter(turn => turn.text) }),
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(9000)]),
-      });
-      if (!result.ok) throw new Error("model_unavailable");
-      const parsed = await result.json();
-      if (request.signal.aborted || !s.cloudSpeech || s.cabinTopic !== topic) return;
-      if (parsed.engine !== "minimax" || parsed.intent !== "restaurant_now" ||
-          !Array.isArray(parsed.selection) ||
-          !CabinDialogue.structure(topic.turns.filter(turn => parsed.selection.includes(turn.id)))) {
-        scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
-        return;
-      }
-      engine = parsed.engine;
+    if (!topic.inference) {
+      const decision = await inferCabinIntent(topic, request);
+      if (request.signal.aborted || !currentCabinTopic(topic)) return;
+      topic.inference = decision;
     }
   } catch {
-    if (request.signal.aborted) return;
-    event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "dialogue_model_unavailable" } });
-    scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+    if (!request.signal.aborted && currentCabinTopic(topic)) {
+      event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "dialogue_model_unavailable" } });
+      if (topic.addressed) replyToCabin(topic, "我听到了。现在暂时接不上，您可以直接告诉我想查路线、找地点还是听音乐。");
+      scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+    }
     return;
   }
-  if (s.cabinTopic !== topic || request.signal.aborted || !enabled("help") ||
-      topic.navTask !== s.navTask || Date.now() >= topic.expiresAt) return;
-  if (!audioSafe() || (s.modal && s.modal !== "festival") || s.liveListening || devices.utterance || speechOutput) {
+  if (!currentCabinTopic(topic) || request.signal.aborted || (topic.fromMic && !s.cloudSpeech)) return;
+  // Subsequent turns keep their own inference. Ignore an old response even when the topic ID is unchanged.
+  scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+  const decision = topic.inference;
+  if (!decision) return;
+  if (decision.intent === "wait" || !Number.isFinite(decision.confidence) ||
+      decision.confidence < data.timing.dialogueIntentConfidence) {
+    event("intent_decision", { purpose: "help", payload: {
+      allowed: false, reason_code: decision.intent === "wait" ? "dialogue_wait" : "dialogue_low_confidence",
+      model_version: decision.engine === "minimax" ? "MiniMax-M3" : "cabin_rules_v1",
+    } });
+    return;
+  }
+  if (decision.intent === "chat" || decision.intent === "unsupported") {
+    if (topic.addressed) {
+      const booking = CabinDialogue.unsupported(topic.turns.at(-1).text) === "booking";
+      const message = decision.intent === "chat" ? decision.reply || "我在听，您可以接着说。"
+        : booking ? "订座需要联系餐厅。您需要的话，我可以帮您查附近餐厅的位置和营业信息。"
+        : "这个请求暂时超出车机的服务范围。我可以查路线、找餐厅或节日活动，也可以推荐音乐。";
+      replyToCabin(topic, message);
+    }
+    return;
+  }
+  if (!Array.isArray(decision.selection) || decision.selection.length === 0 ||
+      !["restaurant", "activity", "music", "traffic", "reroute"].includes(decision.intent)) return;
+  const evidence = topic.turns.filter(turn => decision.selection.includes(turn.id));
+  if (evidence.length !== decision.selection.length) return;
+  if (!cabinCanPresent()) {
     scheduleCabinDialogue(topic, 250);
     return;
   }
-  if (need.near !== "nearby" && !topic.useNearby) {
-    topic.locationQuestion = true;
-    say("当前可以查当前位置附近。要按附近找吗？");
-    if (parked()) setToast("当前可以查当前位置附近。可以说「就找附近」。");
-    scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
+
+  const service = topic.acceptedService || decision.intent;
+  const text = topic.turns.map(turn => turn.cues.useful).join("。");
+  const restaurant = service === "restaurant" ? CabinDialogue.structure(topic.turns) : null;
+  const road = service === "traffic" || service === "reroute";
+  const reference = topic.confirmedReference || (decision.offer && service === "activity" ? "nearby" : decision.reference);
+  if (!s.network) {
+    if (topic.addressed || topic.engaged) replyToCabin(topic, "服务暂时离线，等连上后可以再试。");
     return;
   }
-  scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
-  if (!s.network) return;
-  await simulateSpeech({ service: "restaurant", intent: "implicit", dialogue: topic, engine,
-    catalogContext: { criteria: { now: true, parking: need.parking, kids: need.children,
-      restaurantFeatures: need.restaurantFeatures } } });
+  if (decision.offer && !topic.acceptedService) {
+    if (service === "reroute" && !canCheckCurrentRoute()) return;
+    if (service === "music") {
+      askDialogueQuestion(topic, { kind: "options", service,
+        prompt: topic.questions ? "您想听歌，还是看看附近的热闹活动？" :
+          "想听点欢快的音乐，还是去附近热闹的地方逛逛？",
+        options: [{ value:"music", label:"听欢快音乐" }, { value:"activity", label:"找热闹的地方" }],
+      });
+    } else {
+      askDialogueQuestion(topic, { kind: "offer", service, label: "查备选路线",
+        prompt: "这段确实不太好走。您想看看有没有更快的路线吗？" });
+    }
+    return;
+  }
+  if (service === "restaurant" && (!restaurant || !CabinDialogue.structure(evidence))) return;
+  if (road) {
+    // This Demo has verified mock road facts only for the original route.
+    if (!evidence.some(turn => turn.cues.road) || !canCheckCurrentRoute()) {
+      if (topic.engaged || topic.addressed) replyToCabin(topic, "目前没有可核实的路线信息，我先保持当前导航。");
+      return;
+    }
+    const unclearRoad = /那段|那条|别处|其他路段/.test(text) && !/前面|前方|当前|这里|这边/.test(text);
+    if (reference !== "current_navigation" || (unclearRoad && !topic.confirmedReference)) {
+      askDialogueQuestion(topic, { kind: "reference", reference: "current_navigation",
+        prompt: "您说的是当前导航这条路线吗？", label: "当前路线" });
+      return;
+    }
+  } else if (service === "restaurant" || service === "activity") {
+    if (service === "activity" && !topic.acceptedService && !evidence.some(turn => turn.cues.activity)) return;
+    const locationOutsideNearby = /目的地附近|到了再找|终点附近|沿路|顺路/.test(text);
+    if (reference !== "nearby" || (locationOutsideNearby && !topic.confirmedReference)) {
+      askDialogueQuestion(topic, { kind: "reference", reference: "nearby",
+        prompt: "目前可以查当前位置附近。要按附近找吗？", label: "当前位置附近" });
+      return;
+    }
+    const feature = restaurant && data.catalog.featureSpeechCandidate(text);
+    if (feature) {
+      askDialogueQuestion(topic, { kind: "feature", tag: feature.tag,
+        prompt: "您是想找有" + feature.tag + "的餐厅吗？", label: "按" + feature.tag + "筛选" });
+      return;
+    }
+  } else if (!evidence.some(turn => turn.cues.music) || (reference === "playback" && (!s.track || player.paused))) return;
+
+  // Keep explicit constraints from relevant turns even when the model only cites the request.
+  const criteria = restaurant ? { now: true, parking: restaurant.parking, kids: restaurant.children,
+    restaurantFeatures: restaurant.restaurantFeatures } : service === "activity" ?
+    { now: true, ...(decision.offer ? { tags: ["热闹"] } : {}) } :
+    service === "music" && decision.offer ? { mood: "festive" } : {};
+  await simulateSpeech({ service, text: restaurant ? "" : text, intent: "implicit", dialogue: topic,
+    engine: decision.engine, catalogContext: { criteria } });
   render();
 }
 
@@ -820,7 +1016,8 @@ function recommendedTool(result) {
 }
 
 function markDialogueDelivered(a, source) {
-  if (s.advice !== a || a.outcome || a.delivered || !audioSafe() || !enabled("help")) return;
+  if (s.advice !== a || a.origin !== "proactive" || a.outcome || a.delivered || !audioSafe() ||
+      document.hidden || !enabled("help") || a.purposeRevision !== s.purposeRevision.help) return;
   a.delivered = true;
   adviceEvent("advice_shown", a, { channel: source, delivered: true, request_origin: "proactive" });
 }
@@ -855,7 +1052,7 @@ async function simulateSpeech(item) {
   if (s !== session) return;
   if (item.dialogue && (item.dialogue !== s.cabinTopic || item.dialogue.request?.signal.aborted ||
       Date.now() >= item.dialogue.expiresAt)) return;
-  if (item.dialogue && (!audioSafe() || document.hidden || s.liveListening || devices.utterance || speechOutput)) {
+  if (item.dialogue && !cabinCanPresent()) {
     scheduleCabinDialogue(item.dialogue, 250);
     return;
   }
@@ -889,7 +1086,15 @@ async function simulateSpeech(item) {
     event("service_check_result", { payload: { service_type: tool.type, query_state: s.network ? (tool.status === "results" ? "ok" : tool.status) : "failed", source: tool.provider || "sample",
         ...(search ? { candidate_count: search.candidates.length } : {}) } });
   }
-  if (item.dialogue && (reason || !search?.candidates.length || (s.modal && s.modal !== "festival"))) return;
+  if (item.dialogue && (reason || zeroResults || !s.network || (s.advice && !s.advice.outcome))) {
+    const topic = item.dialogue;
+    if (topic.engaged || topic.addressed) {
+      const message = item.service === "reroute" ? "暂时没找到可用的备选路线，继续按原路线导航。"
+        : "暂时没找到符合条件的结果，您可以换个条件再试。";
+      replyToCabin(topic, message);
+    }
+    return;
+  }
   if (reason) {
     if (explicit) {
       s.voiceCaption = "当前没有可用结果，原车机服务仍可继续使用。";
@@ -897,8 +1102,7 @@ async function simulateSpeech(item) {
         if (s.advice) closeAdvice("cancel");
         s.voiceCaption = tool.prompt;
         say(tool.prompt);
-      } else if (tool?.reason === "live_traffic_unavailable") say(reason);
-      else speak("unavailable");
+      } else say(tool?.reason === "live_traffic_unavailable" ? reason : s.voiceCaption);
     }
     if (explicit) setToast(tool?.reason === "catalog_no_result" ? tool.prompt : "服务不可用 · " + reason);
     return;
@@ -910,6 +1114,8 @@ async function simulateSpeech(item) {
   if (item.dialogue) {
     dismissGreeting();
     item.dialogue.offered = true;
+  }
+  if (item.dialogue && item.service === "restaurant" && search) {
     const first = search.candidates[0];
     const source = search.isMock ? "模拟结果，" : "";
     const fact = first.parking === "available" ? "有停车位，" : "";
@@ -929,7 +1135,6 @@ async function simulateSpeech(item) {
   s.voiceCaption = tool.prompt;
   if (counted) {
     s.seen.add(signature);
-    if (!item.dialogue) adviceEvent("advice_shown", a, { channel: parked() ? "ui" : "voice", delivered: true });
   }
   if (!zeroResults) scheduleAdviceExpiry(a);
   if (!zeroResults || explicit) speakAdvice(a);
@@ -937,7 +1142,7 @@ async function simulateSpeech(item) {
 
 function speakAdvice(a) {
   const { tool } = a;
-  if (a.item.dialogue && !a.delivered) {
+  if (a.origin === "proactive" && !a.delivered) {
     say(tool.prompt, () => markDialogueDelivered(a, "voice"));
     if (parked()) {
       render();
@@ -945,8 +1150,7 @@ function speakAdvice(a) {
     }
     return;
   }
-  if (tool.voice && !tool.provider) speak(tool.voice, tool.prompt);
-  else say(tool.prompt);
+  say(tool.prompt);
 }
 
 function changeAdviceTool(a, next, announce = true) {
@@ -1069,7 +1273,7 @@ async function confirmService(retry = false, snapshot) {
   const a = s.advice;
   if (s.featureClarification) return;
   if (!a || (snapshot && (snapshot.advice !== a || snapshot.revision !== a.revision || snapshot.navTask !== s.navTask)) ||
-      (a.item.dialogue && (!a.delivered || (snapshot && !snapshot.delivered))) ||
+      (a.origin === "proactive" && (!a.delivered || (snapshot && !snapshot.delivered))) ||
       a.pending || a.tool.status !== "ok" || (!retry && a.outcome) || (retry && a.outcome !== "failed")) return;
   if ((!retry && Date.now() >= a.expiresAt) || a.tool.expiresAt <= Date.now() || a.tool.valid_until === 0) {
     finalize(a, "not_executed", "expired");
@@ -1140,10 +1344,7 @@ async function confirmService(retry = false, snapshot) {
     }
     s.voiceCaption = a.result;
     setToast(a.result);
-    if (tool.type !== "music") {
-      if (tool.resultVoice && !tool.provider) speak(tool.resultVoice, a.result);
-      else say(a.result);
-    }
+    if (tool.type !== "music") say(a.result);
   } catch (error) {
     restorePlayback(a);
     if (s.advice !== a || a.outcome) return;
@@ -1151,7 +1352,7 @@ async function confirmService(retry = false, snapshot) {
     s.voiceCaption = a.result;
     const known = ["tool_unavailable", "target_mismatch", "context_changed", "task_changed", "media_unavailable", "playback_not_started", "playback_target_mismatch"];
     finalize(a, "failed", known.includes(error.message) ? error.message : "execution_failed");
-    speak("failed");
+    say(a.result);
   } finally {
     a.pending = false;
     render();
@@ -1419,6 +1620,7 @@ function festivalPopup() {
           <h2>节日习俗</h2><p>${e(f.customs)}</p>
           <h2>你可以说</h2>
           <div class="festival-chips">${festivalShortcuts.map(item => button(item.label, "festival-shortcut", { value: item.caseId || item.label, cls: "festival-chip" })).join("")}</div>
+          <p id="festival-voice-status"></p>
         </div>
       </article>
       ${acceptance || s.companionDismissed ? "" : `<article class="festival-companion">
@@ -1508,13 +1710,13 @@ function searchResults(a) {
     <section class="voice-card service-dialog service-modal search-results" role="dialog" aria-modal="true"
       aria-labelledby="service-title" tabindex="-1">
       <header class="service-header modal-top">
-        <span class="source-tag"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg>小艺 · 出行助手</span>
+        <span class="source-tag"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg>${e(data.assistant.name)} · 出行助手</span>
         ${button("关闭结果", "reject", { cls:"icon-button", symbol:"close", title:"关闭服务弹窗", attrs:'aria-label="关闭结果"' })}
       </header>
       <h2 class="modal-lead" id="service-title">${e(lead)}${filters ? `<span> · ${e(filters)}</span>` : ""}</h2>
       ${body}
       <footer class="service-actions modal-footer">
-        <span>小艺语音 · ${e(hint)}</span>
+        <span>${e(data.assistant.name)} 语音 · ${e(hint)}</span>
         <span class="search-meta">${search.isMock ? "模拟数据" : "在线目录"} · ${items.length} 项</span>
       </footer>
     </section>
@@ -1747,7 +1949,8 @@ function serviceLayer() {
   const tool = a?.tool;
   const searchLabel = a?.search ? data.searchLabels[a.search.catalogQuery.category] + "搜索结果" : "";
   const actionLabel = { traffic:"查询路况", music:"播放所选音乐", reroute:"走这条", place:"开始导航" };
-  const title = clarification ? "餐厅条件确认" : a.outcome === "failed" ? "服务暂不可用" :
+  const title = clarification ? (["offer", "options"].includes(clarification.kind) ? data.assistant.name :
+    clarification.kind === "reference" ? "确认查询范围" : "餐厅条件确认") : a.outcome === "failed" ? "服务暂不可用" :
     searchLabel || ({ traffic:"路况查询", reroute:"备选路线", music:"音乐推荐", place:"地点推荐" })[tool.type] || "确认地点";
   const message = clarification?.prompt || s.voiceCaption;
   if (!parked()) {
@@ -1760,9 +1963,10 @@ function serviceLayer() {
   const closeAction = clarification ? "feature-clarification" : "reject";
   let content;
   if (clarification) {
+    const choices = clarification.options || [{ value: "accept", label: clarification.label || "按" + clarification.tag + "筛选" }];
     content = `<p class="service-copy">${e(message)}</p><div class="actions end-actions">
       ${button("取消", closeAction, { value:"cancel", cls:"quiet" })}
-      ${button("按" + clarification.tag + "筛选", "feature-clarification", { value:"accept", cls:"primary" })}</div>`;
+      ${choices.map(choice => button(choice.label, "feature-clarification", { value:choice.value, cls:"primary" })).join("")}</div>`;
   } else if (a.outcome === "failed") {
     content = `<p class="service-copy">${e(message)}</p><div class="actions end-actions">
       ${button("取消", "close-advice", { cls:"quiet" })}${button("重试", "retry", { cls:"primary" })}</div>`;
@@ -1779,11 +1983,32 @@ function serviceLayer() {
         ${choices}${confirm}</div>`;
   }
   return `<div class="service-shade"><section class="voice-card service-dialog" role="dialog" aria-modal="true" aria-labelledby="service-title">
-    <header class="service-header"><span class="task-icon">${icon(tool?.type === "music" ? "music" : tool?.type === "reroute" ? "road" : "place")}</span>
+    <header class="service-header"><span class="task-icon">${icon((clarification?.service || tool?.type) === "music" ? "music" :
+      (clarification?.service || tool?.type) === "reroute" ? "road" : "place")}</span>
       <h2 id="service-title">${e(title)}</h2>
       ${button("关闭", closeAction, { value: clarification ? "cancel" : "", cls: "icon-button", symbol:"close", attrs: 'aria-label="关闭服务弹窗"' })}</header>
     ${content}
   </section></div>`;
+}
+
+function dialogueQuestionAnswer(pending, phrase, command) {
+  if (command?.action === "reject" || /^(?:都不要|都不用|不换|不用换|先不换|不用听|不听|先不听|不想听|先别放|保持安静)(?:了|吧|音乐)?$/.test(phrase)) return "decline";
+  if (pending.kind === "options") {
+    const option = phrase.replace(/^(?:好[啊呀的]?|那就|那|还是|我想|我要|我先|想|就|先|要)/, "").replace(/(?:吧|啊)$/, "");
+    if (/^(?:第[一1](?:个|项)|听(?:点|首|一首)?(?:欢快|热闹|轻松|安静|舒缓)?(?:的)?(?:音乐|歌|歌曲)?|放|来一首|来点(?:热闹|欢快|轻松)的)$/.test(option)) return "music";
+    if (/^(?:第[二2](?:个|项)|(?:去|找|看看).{0,12}(?:地方|场所|活动|好玩|逛逛))$/.test(option)) return "activity";
+    if (/^(?:都行|都可以|都想|随便)$/.test(phrase)) return "accept";
+  }
+  if (/^(?:是|是的|对|对的|没错|好|好啊|好呀|好的|好吧|行|可以|可以啊|确认|就按这个)$/.test(phrase)) return "accept";
+  if (pending.kind === "offer") {
+    if (pending.service === "reroute" && /^(?:换|换吧|换一条|换条路|查一下|看看|查备选路线|试试绕行)$/.test(phrase)) return "accept";
+  }
+  if (pending.kind === "reference") {
+    if (pending.reference === "current_navigation" && /^(?:当前路线|当前导航|是当前路线|就是前方)$/.test(phrase)) return "accept";
+    if (pending.reference === "nearby" && /^(?:就找附近|附近就行|当前位置附近|就查附近)$/.test(phrase)) return "accept";
+  }
+  if (pending.kind === "feature" && /^(?:就按这个|按这个筛选)$/.test(phrase)) return "accept";
+  return null;
 }
 
 async function handleVoice(original, info = {}) {
@@ -1792,6 +2017,9 @@ async function handleVoice(original, info = {}) {
   const snapshot = info.context;
   if (snapshot && (snapshot.session !== s || snapshot.helpRevision !== s.purposeRevision.help)) return;
   let text = data.normalizeVoice(original.trim());
+  const transcript = text;
+  const nameCall = data.assistant.callPrefix.exec(text);
+  if (nameCall) text = text.slice(nameCall[0].length).replace(/^[\s\p{P}]+/u, "");
   if (s.cabinTopic && !s.cabinTopic.offered) text = text.replace(/((?:那)?(?:我们|咱们))去老吃(?=[，。！？,.!?]|$)/, "$1去哪吃");
   if (s.advice?.item.dialogue && s.advice.delivered && !s.advice.outcome) {
     text = text.replace(/^(到航|导杭|倒航|道行)(?=(?:到|去)(?:这家|那家|那里))/, "导航");
@@ -1806,7 +2034,7 @@ async function handleVoice(original, info = {}) {
   }
   if (s.explicitVoiceActive) stopExplicitVoice();
   s.livePartial = "";
-  s.liveSpeech = text;
+  s.liveSpeech = nameCall ? transcript : text;
   clearTimeout(captionTimer);
   captionTimer = setTimeout(() => { s.liveSpeech = ""; refreshTranscript(); }, 3800);
   refreshTranscript();
@@ -1814,26 +2042,83 @@ async function handleVoice(original, info = {}) {
     event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "low_asr_confidence" } });
     return;
   }
-  if (s.modal === "festival" && audioSafe()) {
-    const question = festivalShortcuts.find(item => item.answer && item.label === phrase);
-    if (question) {
-      answerFestivalQuestion(question.answer);
-      render();
-      return;
+  const festivalAction = s.modal === "festival" && (!snapshot || snapshot.modal === "festival") &&
+    parked() && audioSafe() && festivalVoiceAction(phrase);
+  const questionWasDelivered = snapshot?.clarification === s.featureClarification && snapshot?.clarificationDelivered;
+  const validQuestionInterruption = info.interrupted && questionWasDelivered && s.featureClarification?.topic;
+  const canInterruptPlayback = info.interrupted || !speechOutput;
+  const namedFollowup = Date.now() < s.nameAttentionUntil &&
+    (!snapshot || snapshot.nameAttentionUntil === s.nameAttentionUntil);
+  const validNamedInterruption = info.interrupted && (nameCall || namedFollowup);
+  const festivalAdvice = s.advice?.item.entry === "festival" && s.advice.search && !s.advice.outcome &&
+    snapshot?.advice === s.advice && snapshot.revision === s.advice.revision && snapshot.navTask === s.navTask;
+  const validFestivalInterruption = canInterruptPlayback && (festivalAction || (festivalAdvice &&
+    (CabinDialogue.directedConfirm(phrase) || spokenSearchChoice(phrase, s.advice.search.candidates))));
+  const culture = cultureEntry(text);
+  const validCultureInterruption = culture && canInterruptPlayback;
+  if (info.overlappedPlayback && !validQuestionInterruption && !validFestivalInterruption &&
+      !validNamedInterruption && !validCultureInterruption) return;
+  if (snapshot?.modal === "festival" && s.modal !== "festival") return;
+  if ((nameCall || namedFollowup) && (!audioSafe() || document.hidden)) return;
+  if (nameCall || namedFollowup) s.nameAttentionUntil = 0;
+  if (nameCall && /^(?:你好|在吗|你在吗|在不在|你在不在|听得到吗|能听到吗)?$/.test(phrase)) {
+    if (enabled("help")) s.nameAttentionUntil = Date.now() + data.assistant.followupMs;
+    setToast(data.assistant.acknowledgement);
+    say(data.assistant.acknowledgement);
+    return;
+  }
+  if (festivalAction) {
+    if (festivalAction.control === "close") dismissGreeting();
+    else if (festivalAction.control === "replay") say(data.festival.welcomeMessage);
+    else if (festivalAction.control === "companion") s.companionDismissed = true;
+    else await activateFestivalShortcut(festivalAction.shortcut, text);
+    render();
+    return;
+  }
+  if (culture) {
+    if (!audioSafe() || document.hidden) return;
+    if (!enabled("help") || s.featureClarification || (s.advice && !s.advice.outcome)) {
+      say(culture.reply);
+      setToast(culture.reply);
+    } else {
+      collectCabinTurn(text, { ...info, addressed: true, overlappedPlayback: false });
     }
-    if (/^关闭(?:宋干节|节日)(?:祝福|弹窗|卡片?)$/.test(phrase)) {
-      dismissGreeting();
-      render();
-      return;
-    }
+    return;
   }
   const activeAdvice = s.advice;
+  const addressed = Boolean(nameCall) || namedFollowup || info.addressed === true || explicitVoice ||
+    /^(?:你好(?:车机|助手)?|车内助手|车机|助手|请|帮我|给我|你觉得|能(?:不能)?帮我|可以帮我)/.test(text);
   const command = data.voiceCommands.find(item => item.pattern.test(phrase));
-  const directedService = explicitVoice || /^(?:你好(?:车机|助手)?|请|帮我|给我|推荐|搜|找一家|找一首|我想去|我想听|导航|播放|查一下|查下|查询|切换)/.test(text);
+  const directedService = addressed || /^(?:推荐|搜|找一家|找一首|导航(?:到|去)|播放|查一下|查下|查询|切换)/.test(text);
   const isTagSearch = data.catalog.restaurantRequest(text);
   const restaurantContext = command?.caseId === "restaurant" || isTagSearch ||
-    activeAdvice?.search?.catalogQuery.category === "restaurant" || !!s.cabinTopic;
+    activeAdvice?.search?.catalogQuery.category === "restaurant" || s.cabinTopic?.turns.some(turn => turn.cues.food);
   const cabinCues = CabinDialogue.cues(text);
+  if (s.featureClarification?.topic) {
+    const pending = s.featureClarification;
+    const answer = dialogueQuestionAnswer(pending, phrase, command);
+    if (answer) {
+      if (!pending.delivered || (snapshot && !questionWasDelivered)) return;
+      await resolveFeatureClarification(answer !== "decline", answer === "decline" ? "" : text, answer);
+      return;
+    }
+    if (info.overlappedPlayback) return;
+    if (cabinCues.excluded) { await resolveFeatureClarification(false); return; }
+    // A new topic or distinct request supersedes the pending question.
+    clearCabinDialogue();
+    stopVoice();
+    render();
+  }
+  if (addressed && !cabinCues.nonCurrent && CabinDialogue.unsupported(text)) {
+    clearCabinDialogue();
+    if (enabled("help")) collectCabinTurn(text, { ...info, addressed });
+    else {
+      const message = "这个请求暂时超出车机的服务范围。";
+      if (parked()) setToast(message);
+      say(message);
+    }
+    return;
+  }
   if (["music", "activity"].includes(command?.caseId) &&
       (cabinCues.excluded || /不想听|不想去|不要推荐|别推荐|不用推荐|不想玩|不想放/.test(phrase))) return;
   if (restaurantContext && cabinCues.nonCurrent) {
@@ -1849,7 +2134,7 @@ async function handleVoice(original, info = {}) {
     render();
     return;
   }
-  if (s.featureClarification && !info.overlappedPlayback) {
+  if (s.featureClarification) {
     if (/^(?:是|是的|对|没错|就按这个|按这个筛选)$/.test(phrase)) {
       await resolveFeatureClarification(true);
       return;
@@ -1858,14 +2143,15 @@ async function handleVoice(original, info = {}) {
       await resolveFeatureClarification(false);
       return;
     }
-    if (command || directedService || isTagSearch) s.featureClarification = null;
+    if (directedService) { clearCabinDialogue(); s.featureClarification = null; }
     else return;
   }
-  if (restaurantContext && audioSafe() && !info.overlappedPlayback) {
+  if (restaurantContext && audioSafe() && (directedService ||
+      (activeAdvice?.search?.catalogQuery.category === "restaurant" && !activeAdvice.outcome))) {
     const hint = data.catalog.featureSpeechCandidate(text);
     if (hint) { askRestaurantFeature(hint, explicitVoice); return; }
   }
-  if (multiTurn && s.cabinTopic && !directedService && !info.overlappedPlayback && cabinCues.excluded &&
+  if (s.cabinTopic && !directedService && !info.overlappedPlayback && cabinCues.excluded &&
       collectCabinTurn(text, info)) { render(); return; }
   if (activeAdvice?.search && !activeAdvice.outcome) {
     const isMusic = activeAdvice.search.type === "music";
@@ -1880,11 +2166,7 @@ async function handleVoice(original, info = {}) {
   } else if (CabinDialogue.directedConfirm(phrase) && !activeAdvice && !directedService) {
     return;
   }
-  if (multiTurn && !directedService && (!command || (command.action === "service" && command.caseId === "restaurant")) &&
-      !(activeAdvice?.search && !activeAdvice.outcome && data.catalog.isRefinement(activeAdvice.search.catalogQuery.category, phrase)) &&
-      collectCabinTurn(text, info)) return;
   if (!audioSafe()) return;
-  if (directedService || (command?.action === "service" && command.caseId !== "restaurant")) clearCabinDialogue();
   const resultChoice = activeAdvice?.search && !activeAdvice.outcome && spokenSearchChoice(phrase, activeAdvice.search.candidates);
   if (resultChoice) {
     if (resultChoice.target) selectSearchResult(resultChoice.target, snapshot);
@@ -1907,6 +2189,19 @@ async function handleVoice(original, info = {}) {
     render();
     return;
   }
+  const indirectOffer = CabinDialogue.invitation(cabinCues) &&
+    !/^(?:帮我|给我|请|能(?:不能)?帮我)?(?:查|查询|推荐|搜|播放|切换|换|导航)/.test(phrase);
+  if (addressed && enabled("help") && (!command || (indirectOffer && command.action === "service")) &&
+      (!namedCategory || indirectOffer)) {
+    collectCabinTurn(text, { ...info, addressed });
+    return;
+  }
+  if (!directedService && (!command || command.action === "service" ||
+      (command.action === "confirm" && !activeAdvice && cabinCues.agree))) {
+    if (enabled("help")) collectCabinTurn(text, info);
+    return;
+  }
+  if (directedService) clearCabinDialogue();
   const match = command || (namedCategory && { action: "service", caseId: namedCategory });
   if (!match) { refreshDevices(); return; }
   switch (match.action) {
@@ -1916,7 +2211,7 @@ async function handleVoice(original, info = {}) {
     case "album": openAlbum(); break;
     case "home": dismissGreeting(); s.page = "home"; break;
     case "festival":
-      if (s.modal === "festival") speak(data.festival.welcomeAudio);
+      if (s.modal === "festival") say(data.festival.welcomeMessage);
       else if (acceptance && parked() && s.greeted) { s.page = "home"; s.modal = "festival"; }
       else setToast(s.greeted ? "本次节日祝福已收起。" : "当前没有可用的节日祝福。");
       break;
@@ -1930,7 +2225,8 @@ async function handleVoice(original, info = {}) {
     case "stopListening": updatePurpose("help", "paused"); break;
     case "stopCamera": updatePurpose("album", "paused"); break;
     case "reject":
-      if (snapshot && (snapshot.advice !== s.advice || snapshot.revision !== s.advice?.revision)) break;
+      if (snapshot && (snapshot.advice !== s.advice || snapshot.revision !== s.advice?.revision ||
+          (s.advice?.item.dialogue && !snapshot.delivered))) break;
       if (s.modal === "festival") dismissGreeting();
       else closeAdvice("reject");
       break;
@@ -1938,6 +2234,12 @@ async function handleVoice(original, info = {}) {
       if (!snapshot || (snapshot.advice === s.advice && snapshot.revision === s.advice?.revision && snapshot.navTask === s.navTask)) await changeTarget();
       break;
     case "confirm":
+      if (s.advice?.item.dialogue && !s.advice.search) {
+        const type = s.advice.tool.type;
+        const valid = type === "reroute" ? /^(?:就)?走这条(?:吧)?$/.test(phrase)
+          : type === "traffic" && /^(?:查吧|查询路况|查一下)$/.test(phrase);
+        if (!valid) break;
+      }
       if (!s.advice?.search && (phrase === "就这个" || phrase === "就那个" ||
           (s.advice?.revision > 1 && (!snapshot || !/开始导航|这条新路线|放吧|播放吧/.test(phrase))))) {
         setToast("请确认当前候选，或明确说「开始导航」。");
@@ -1968,11 +2270,11 @@ function refreshTranscript() {
   const listening = s.vehicle !== "unknown" && (s.liveListening || Boolean(s.livePartial));
   const pending = s.featureClarification?.prompt || (!s.advice?.outcome && s.advice && s.voiceCaption);
   // 浏览器拦截自动播报或播报结束时，仍保留欢迎字幕及可点按的助手入口。
-  const greetingText = s.modal === "festival" ? data.voicePlaybackText.welcome : "";
+  const greetingText = s.modal === "festival" ? data.festival.welcomeMessage : "";
   const text = (listening && (s.livePartial || "正在听…")) || speechOutput?.text || s.toast || s.liveSpeech || pending || greetingText;
   const state = listening ? "listening" : speechOutput && !speechOutput.pending ? "speaking" : text ? "active" : "idle";
   target.hidden = !text;
-  target.querySelector("span").textContent = listening || (!speechOutput && !s.toast && s.liveSpeech) ? "乘员" : "车内助手";
+  target.querySelector("span").textContent = listening || (!speechOutput && !s.toast && s.liveSpeech) ? "乘员" : data.assistant.name;
   target.querySelector("b").textContent = text || "";
   target.parentElement.dataset.state = state;
 }
@@ -1982,6 +2284,13 @@ function refreshDevices() {
   const cameraState = document.querySelector("#purpose-camera-state");
   if (micState) micState.textContent = devices.status.mic;
   if (cameraState) cameraState.textContent = devices.status.camera;
+  const festivalVoiceStatus = document.querySelector("#festival-voice-status");
+  if (festivalVoiceStatus) {
+    festivalVoiceStatus.textContent = !devices.local ? "本机设备演示支持语音"
+      : devices.status.mic.startsWith("正在监听") ? "正在监听，可直接说"
+      : devices.status.mic === "请允许浏览器访问" ? "请允许浏览器访问麦克风"
+      : "点助手头像启用语音，可直接说出上面的问句";
+  }
   refreshTranscript();
 }
 
@@ -2125,7 +2434,7 @@ function render() {
   app.innerHTML = `<main class="cockpit state-${e(s.vehicle)}${parkedHome ? " startup-shell" : s.page === "service" ? " navigation-shell" : ""}">
     ${parkedHome ? "" : topBar()}
     <div class="assistant" id="assistant" data-state="idle">
-      <button class="assistant-avatar" type="button" data-action="assistant-input" aria-label="和车内助手说话" title="和车内助手说话"><span></span></button>
+      <button class="assistant-avatar" type="button" data-action="assistant-input" aria-label="和 ${e(data.assistant.name)} 说话" title="和 ${e(data.assistant.name)} 说话"><span></span></button>
       <p id="cockpit-transcript" class="cockpit-transcript" hidden><span></span><b></b></p>
     </div>
     <div class="cockpit-stage">
@@ -2153,7 +2462,8 @@ function render() {
     app.querySelector(".thumb-item.active")?.scrollIntoView({block:"nearest"});
   }
   refreshDevices();
-  if (s.advice?.item.dialogue && service && (parked() || !speechOutput)) markDialogueDelivered(s.advice, "ui");
+  if (s.featureClarification?.topic && service && parked()) s.featureClarification.delivered = true;
+  if (s.advice?.origin === "proactive" && service && parked() && !s.featureClarification) markDialogueDelivered(s.advice, "ui");
 }
 
 async function startSearch(category, text) {
@@ -2169,12 +2479,13 @@ function cloudControls() {
     file: "请双击「打开真实设备演示.command」使用云端语音。",
     missing: "双击「配置云端语音.command」填入 MiniMax 中国站密钥，再检查配置。",
     error: "本机服务不可用或版本过旧，请重新启动真实设备演示。",
-    ready: enabled("help") ? (s.cloudSpeech ? "当前使用 MiniMax 转写语音、判断餐厅需求并生成中文女声回复。可随时停止。" :
+    ready: enabled("help") ? (s.cloudSpeech ? "当前使用 MiniMax 转写语音、判断隐式服务需求并生成中文女声回复。可随时停止。" :
       "开启后，MiniMax 将转写语音、判断餐厅需求并生成语音回复。请先征得同乘人同意。") :
       "主动帮助未开启。仅将下一句语音发送至 MiniMax 转写，不发送闲聊文字。请先征得同乘人同意。",
   };
   const action = s.cloudSpeech ? button("停止云端处理", "cloud-stop", {cls:"quiet"})
-    : state === "ready" ? button(enabled("help") ? "同意云端处理" : "同意单次转写", "cloud-start", {cls:"primary"})
+    : state === "ready" ? button(enabled("help") ?
+      (acceptance ? "同意云端处理" : "启用云端语音") : "同意单次转写", "cloud-start", {cls:"primary"})
     : ["missing","error"].includes(state) ? button("检查配置", "cloud-check", {cls:"quiet"}) : "";
   return `<div class="permission-row"><span class="round-icon">${icon("mic")}</span><div><h3>MiniMax 语音与闲聊</h3><p>${e(notices[state])}</p></div>${action}</div>`;
 }
@@ -2195,7 +2506,7 @@ async function checkSpeechConfig() {
   if (state === "ready" && s.autoStartCloudSpeech && enabled("help") && !s.cloudSpeech) {
     s.cloudSpeech = true;
     syncDevices();
-    if (navigator.userActivation?.hasBeenActive) void devices.unlock();
+    void devices.unlock();
   }
   if (s.modal === "permissions") render();
 }
@@ -2235,6 +2546,7 @@ async function runAction(action, value, keyboard = false) {
     case "cloud-start":
       if (!parked() || s.modal !== "permissions" || s.cloudState !== "ready") return;
       clearCabinDialogue();
+      if (!acceptance && enabled("help")) s.autoStartCloudSpeech = true;
       s.cloudSpeech = true;
       s.modal = "";
       startVoiceInput();
@@ -2293,7 +2605,7 @@ async function runAction(action, value, keyboard = false) {
       s.modal = "";
       break;
     case "greeting-audio":
-      if (s.modal === "festival") speak(data.festival.welcomeAudio);
+      if (s.modal === "festival") say(data.festival.welcomeMessage);
       return;
     case "dismiss-welcome":
       dismissGreeting();
@@ -2302,17 +2614,8 @@ async function runAction(action, value, keyboard = false) {
       s.companionDismissed = true;
       break;
     case "festival-shortcut": {
-      if (s.modal !== "festival" || !parked()) return;
       const shortcut = festivalShortcuts.find(item => (item.caseId || item.label) === value);
-      if (!shortcut) return;
-      if (shortcut.answer) { answerFestivalQuestion(shortcut.answer); break; }
-      const example = data.cases.find(item => item.id === shortcut.caseId);
-      if (!example) return;
-      stopVoice();
-      s.modal = "";
-      s.selectedCase = shortcut.caseId;
-      s.currentMoment = { ...example, text: shortcut.label, intent: "explicit" };
-      await simulateSpeech(s.currentMoment);
+      await activateFestivalShortcut(shortcut);
       break;
     }
     case "temperature":
@@ -2367,7 +2670,7 @@ async function runAction(action, value, keyboard = false) {
           if (s !== session || session.cabinReplay !== replay || !enabled("help")) return;
           s.currentMoment = turn;
           render();
-          await handleVoice(turn.text);
+          await handleVoice(turn.text, { addressed: turn.addressed });
           if (turn !== turns.at(-1)) await new Promise(resolve => setTimeout(resolve, 600));
         }
         return;
@@ -2388,7 +2691,7 @@ async function runAction(action, value, keyboard = false) {
     case "retry": await confirmService(true); return;
     case "reject": closeAdvice("reject"); break;
     case "ignore-advice": closeAdvice("no_response"); break;
-    case "feature-clarification": await resolveFeatureClarification(value === "accept"); return;
+    case "feature-clarification": await resolveFeatureClarification(value !== "cancel", "", value); return;
     case "close-advice": closeAdvice("cancel"); break;
     case "clarify": await changeTarget(value); break;
     case "change-target": await changeTarget(); break;
@@ -2513,7 +2816,7 @@ app.addEventListener("change", evt => {
   }
   else if (el.id === "demo-priority") {
     s.priority = el.value;
-    if (!audioSafe()) { stopVoice(); devices.cancelSpeech(); }
+    if (!audioSafe()) { s.nameAttentionUntil = 0; stopVoice(); devices.cancelSpeech(); }
   } else if (el.id === "demo-source" && el.value !== s.source) {
     s.source = el.value;
     s.purposeRevision.album++;
@@ -2565,15 +2868,23 @@ function fitCockpit() {
 new ResizeObserver(fitCockpit).observe(cockpitViewport);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    s.nameAttentionUntil = 0;
     clearCabinDialogue();
     devices.cancelSpeech();
     stopVoice();
   }
 });
 fitCockpit();
+const initialGreeting = !openAlbumOnLoad && showGreeting();
 if (openAlbumOnLoad) openAlbum();
-else showGreeting();
 refreshVolume();
 render();
 syncDevices();
-if (s.autoStartCloudSpeech && devices.local) void checkSpeechConfig();
+if (s.autoStartCloudSpeech && devices.local) {
+  const session = s;
+  void checkSpeechConfig().then(() => {
+    if (s === session && initialGreeting && s.modal === "festival" && s.cloudSpeech && !speechOutput) {
+      say(data.festival.welcomeMessage);
+    }
+  });
+}

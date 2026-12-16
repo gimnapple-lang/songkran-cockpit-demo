@@ -331,6 +331,7 @@ a { color: var(--accent); }
 .festival-info { border-top: 1px solid var(--border-card); padding-top: 16px; }
 .festival-info p { margin: 6px 0 16px; font-size: 13.5px; line-height: 1.5; color: var(--festival-ink); }
 .festival-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.festival-info #festival-voice-status { margin: 9px 0 0; font-size: 12px; color: #ffffff91; }
 .festival-chip {
   min-height: 34px; padding: 7px 14px; border-radius: 999px; border-color: #ffffff1a;
   background: var(--border-card); color: var(--festival-ink); font-size: 12.5px;

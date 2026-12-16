@@ -46,7 +46,7 @@ window.SongkranData = {
     if (sample.status !== "ok") return sample;
     const result = await songkranServices.call("navigation_route", sample.target);
     const detail = (result.distance / 1000).toFixed(1) + " 公里 · 约 " + Math.max(1, Math.round(result.duration / 60)) + " 分钟";
-    return { ...sample, ...result, detail, voice: null, resultVoice: null,
+    return { ...sample, ...result, detail,
       prompt: "已算出" + result.name + "，" + detail + "。要切换吗？" };
   },
   async onlineSearch(category, criteria, time, excluded = [], query = "") {

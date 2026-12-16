@@ -1,4 +1,13 @@
+const templePlace = "(?:泰国的?)?(?:佛寺|寺庙|寺院)";
+const templeGarment = "(?:短裤|短裙|背心|吊带)";
+
 window.SongkranMockData = {
+  "assistant": {
+    "name": "EVA",
+    "callPrefix": /^(?:(?:你好|嗨|嘿)[\s，、。,.!！]*)?(?:e[\s.]*v[\s.]*a(?![a-z0-9])|伊娃|依娃|艾娃)(?!的|说过|刚才说|昨天说)/i,
+    "acknowledgement": "我在，您说。",
+    "followupMs": 10000
+  },
   "festival": {
     "id": "songkran",
     "market": "TH",
@@ -15,7 +24,7 @@ window.SongkranMockData = {
     "greeting": "宋干节快乐",
     "trip": "清迈家庭出游",
     "title": "宋干节",
-    "welcomeAudio": "assets/welcome.m4a",
+    "welcomeMessage": "宋干节快乐！祝您和家人一路平安，玩得开心。",
     "subtitle": "泼水节 · 泰国传统新年",
     "blessing": "值此宋干佳节，愿清凉圣水洗去尘劳，\n愿吉祥与喜悦，伴您一路顺遂前行。",
     "customs": "泼水祈福、浴佛礼敬、向长辈洒水祝福、堆沙塔",
@@ -25,9 +34,9 @@ window.SongkranMockData = {
       "blessing": "愿您内心安宁，所行皆顺遂，祝您节日吉祥"
     },
     "demoShortcuts": [
-      {"label": "我想了解宋干节的民俗", "answer": "宋干节，人们会为佛像沐浴，向长辈手上轻洒清水，送上新年祝福。"},
+      {"label": "我想了解宋干节的民俗", "voiceTopic": "customs", "answer": "宋干节，人们会为佛像沐浴，向长辈手上轻洒清水，送上新年祝福。"},
       {"label": "导航去附近的泼水节活动", "caseId": "activity"},
-      {"label": "宋干节有什么传统美食", "answer": "可以尝尝泰式凉饭，米饭浸在茉莉花香的凉水里，配上几碟小菜。"}
+      {"label": "宋干节有什么传统美食", "voiceTopic": "food", "answer": "可以尝尝泰式凉饭，米饭浸在茉莉花香的凉水里，配上几碟小菜。"}
     ],
     "shortcuts": [
       {"label": "查一下前方路况", "caseId": "traffic"},
@@ -35,6 +44,44 @@ window.SongkranMockData = {
       {"label": "播放节日音乐", "caseId": "music"}
     ]
   },
+  "culturalReplies": [
+    {
+      "sourceIds": ["KB_TH_134", "CUL_TH_076", "CUL_TH_077", "CUL_TH_078"],
+      "question": /^(?:宋干节|泼水节)(?:除了泼水)?(?:还)?(?:有哪些?|有什么)(?:传统)?(?:民俗|习俗)$/,
+      "reply": "宋干节是泰国传统新年，常见习俗有浴佛、堆沙塔和给长辈洒水祝福。",
+      "followup": /^(?:给|向)长辈(?:洒水)?(?:的?那个)?(?:要)?怎么(?:做|行礼|洒水)$/,
+      "followupReply": "先征得长辈同意，再把水轻轻洒在长辈的手掌上，送上祝福。"
+    },
+    {
+      "sourceIds": ["KB_TH_130"],
+      "question": new RegExp(
+        `^(?:去|进|参观)?${templePlace}(?:怎么穿|穿什么(?:衣服)?(?:(?:比较)?合适)?|(?:着装|穿衣)有什么(?:要求|讲究)|着装要求是什么|` +
+        `(?:能不能|可不可以|能否)穿${templeGarment}(?:吗)?|(?:可以|能)穿${templeGarment}吗|穿${templeGarment}(?:行不行|可以吗))$|` +
+        `^穿${templeGarment}(?:(?:能不能|可不可以|能否)进${templePlace}(?:吗)?|(?:可以|能)进${templePlace}吗)$`
+      ),
+      "reply": "去泰国佛寺一般不建议穿短裤。建议遮住肩膀和膝盖，具体着装要求以入口告示为准。"
+    },
+    {
+      "sourceIds": ["CUL_TH_033"],
+      "question": /^(?:寺庙(?:的)?大殿|佛殿|大殿)(?:里(?:面)?|内)?(?:(?:能不能|可不可以|能否)(?:拍照|拍摄)(?:吗)?|(?:可以|能)(?:拍照|拍摄)吗)$/,
+      "reply": "大殿里能否拍照请先看入口的告示，拿不准可以问工作人员。"
+    },
+    {
+      "sourceIds": ["CUL_TH_081", "KB_TH_136"],
+      "question": /^(?:泰国的?)?水灯节(?:是什么(?:节日)?|怎么过|是做什么的|有什么习俗)$/,
+      "reply": "水灯节有把水灯放进水里的习俗。每年的公历日期可能不同。"
+    },
+    {
+      "sourceIds": ["CUL_TH_098"],
+      "question": /^(?:泰国的?)?万佛节(?:是什么(?:节日)?|怎么过|有什么(?:仪式|习俗))$/,
+      "reply": "万佛节是泰国的佛教节日，一些寺庙会举行巡烛仪式。"
+    },
+    {
+      "sourceIds": ["CUL_TH_051", "CUL_TH_052"],
+      "question": /^(?:什么是清真(?:饮食|食品)?|清真(?:饮食|食品)?(?:到底)?是什么(?:意思)?)$/,
+      "reply": "清真饮食遵循伊斯兰饮食规范。判断一家店是否有认证，可以查看能核实的认证信息。"
+    }
+  ],
   "timing": {
     "adviceMs": 25000,
     "observationMs": 120000,
@@ -42,6 +89,8 @@ window.SongkranMockData = {
     "maxCandidates": 32,
     "highlightPeriodMs": 3200,
     "dialogueQuietMs": 1250,
+    "dialogueMaxQuestions": 3,
+    "dialogueIntentConfidence": 0.72,
     "dialogueTopicMs": 16000,
     "dialogueMaxTurns": 6
   },
@@ -104,9 +153,7 @@ window.SongkranMockData = {
       "direction": "往古城方向",
       "observed_at": "09:41",
       "detail": "当前路段拥堵，预计多用 12 分钟",
-      "prompt": "要查一下前方路况吗？",
-      "voice": "traffic",
-      "resultVoice": "traffic-result"
+      "prompt": "要查一下前方路况吗？"
     },
     "reroute": {
       "type": "reroute",
@@ -117,15 +164,12 @@ window.SongkranMockData = {
       "taskId": "nav-01",
       "name": "北门绕行",
       "detail": "预计节省 8 分钟 · 6.4 公里",
-      "prompt": "前方拥堵。北门有一条备选路线，要换吗？",
-      "voice": "reroute",
-      "resultVoice": "route-result"
+      "prompt": "前方拥堵。北门有一条备选路线，要换吗？"
     },
     "ambiguous": {
       "type": "place",
       "status": "ambiguous",
       "prompt": "你指的是餐厅还是宋干节活动地点？",
-      "voice": "clearup",
       "choices": ["restaurant", "activity"]
     },
     "stale": {
@@ -140,6 +184,29 @@ window.SongkranMockData = {
     }
   },
   "cases": [
+    {
+      "id": "dialogue-music-invitation",
+      "label": "车内闲聊 · 街上有点冷清，推荐音乐或活动",
+      "turns": [{"speaker": "乘员", "text": "今天街上有点冷清。"}]
+    },
+    {
+      "id": "dialogue-booking",
+      "label": "直接问车机 · 帮我订个座",
+      "turns": [{"speaker": "乘员", "text": "帮我订个座。", "addressed": true}]
+    },
+    {
+      "id": "dialogue-reroute",
+      "label": "车内闲聊 · 先抱怨，再提议绕路",
+      "turns": [
+        {"speaker": "乘员甲", "text": "这边堵得走不动了。"},
+        {"speaker": "乘员乙", "text": "要不咱们绕一下？"}
+      ]
+    },
+    {
+      "id": "dialogue-complaint",
+      "label": "车内闲聊 · 觉得堵，询问是否查备选",
+      "turns": [{"speaker": "乘员甲", "text": "这边堵得走不动了。"}]
+    },
     {
       "id": "dialogue-restaurant",
       "label": "两个人闲聊 · 商量去哪吃",
@@ -311,24 +378,6 @@ window.SongkranMockData = {
       {"target": "playlist-songkran-splash", "name": "宋干节水花派对", "mood": "festive", "tags": ["宋干节", "热闹", "亲子"], "trackIds": ["track-splash-drums", "track-garland-parade", "track-elephant-clap", "track-flower-window"]},
       {"target": "playlist-homeward", "name": "回程慢慢听", "mood": "calm", "tags": ["回程", "舒缓", "纯音乐"], "trackIds": ["track-homeward-breeze", "track-window-stars", "track-riverside-beats"]}
     ]
-  },
-  "voicePlaybackText": {
-    "welcome": "宋干节快乐！祝您和家人一路平安，玩得开心。",
-    "festival-customs": "宋干节，人们会为佛像沐浴，向长辈手上轻洒清水，送上新年祝福。",
-    "festival-food": "可以尝尝泰式凉饭，米饭浸在茉莉花香的凉水里，配上几碟小菜。",
-    "camera-shot": "照片拍好啦。",
-    "traffic": "要查一下前方路况吗？",
-    "traffic-result": "当前路段拥堵，预计多用十二分钟。",
-    "reroute": "前方拥堵。北门有一条备选路线，要换吗？",
-    "route-result": "已切换到北门绕行，等待驶入新路线。",
-    "clearup": "你指的是餐厅还是宋干节活动地点？",
-    "activity": "帮您找到了附近的活动，要开始导航吗？",
-    "restaurant": "帮您找到了附近的餐厅，要开始导航吗？",
-    "restaurant2": "给您换了一家餐厅，要开始导航吗？",
-    "place-result": "已为您启动导航。",
-    "music": "找到几首适合播放的音乐，要听哪一首？",
-    "unavailable": "当前没有可用结果，原车机服务仍可继续使用。",
-    "failed": "当前执行失败，可以重试。"
   },
   "assets": {
     "p1": {

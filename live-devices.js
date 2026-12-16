@@ -1,14 +1,32 @@
 "use strict";
 
+function resemblesPlayback(text, playback) {
+  if (playback.includes(text)) return true;
+  const tolerance = text.length < 4 ? 0 : Math.floor((text.length + 1) / 4);
+  if (tolerance === 0 || text.length - playback.length > tolerance) return false;
+
+  // Compare against any part of the playback, allowing small transcription errors.
+  let previous = new Uint16Array(playback.length + 1);
+  let row = new Uint16Array(previous.length);
+  for (let i = 0; i < text.length; i++) {
+    row[0] = i + 1;
+    for (let j = 0; j < playback.length; j++) {
+      row[j + 1] = Math.min(previous[j + 1] + 1, row[j] + 1,
+        previous[j] + (text[i] === playback[j] ? 0 : 1));
+    }
+    [previous, row] = [row, previous];
+  }
+  return previous.some(distance => distance <= tolerance);
+}
+
 class LiveDevices {
-  constructor({ changed, heard, partial, speaking, context, outputAudio, pauseOutput, resumeOutput, interrupt, singleTurn, normalize, speechError, gesture, frameObserved, canListen }) {
+  constructor({ changed, heard, partial, speaking, context, outputAudio, interrupt, isAssistantCall, singleTurn, normalize, speechError, gesture, frameObserved, canListen }) {
     this.changed = changed;
     this.heard = heard;
     this.partial = partial;
     this.speaking = speaking;
     this.outputAudio = outputAudio;
-    this.pauseOutput = pauseOutput;
-    this.resumeOutput = resumeOutput;
+    this.isAssistantCall = isAssistantCall;
     this.singleTurn = singleTurn;
     this.interrupt = interrupt;
     this.normalize = normalize;
@@ -180,8 +198,6 @@ class LiveDevices {
 
   cancelSpeech() {
     const active = this.processing;
-    this.resumeOutput(this.pausedOutput);
-    this.pausedOutput = null;
     this.processing = null;
     this.pendingUtterances = [];
     this.utterance = null;
@@ -202,7 +218,7 @@ class LiveDevices {
     }
     const output = this.outputAudio();
     const rms = Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
-    const quiet = rms < (output && !this.pausedOutput ? .020 : .013);
+    const quiet = rms < (output ? .020 : .013);
     if (!this.utterance) {
       this.preroll.push(samples);
       if (this.preroll.length > 3) this.preroll.shift();
@@ -220,11 +236,7 @@ class LiveDevices {
     const precedingSilence = input.silent;
     input.silent = quiet ? precedingSilence + 1 : 0;
     if (!quiet && ++input.voiced === 2) {
-      this.speaking(true);
-      if (output && !this.pausedOutput) {
-        this.pausedOutput = output;
-        this.pauseOutput(output);
-      }
+      if (!input.overlap) this.speaking(true);
       if (!this.processing) this.startStream(input);
     }
     // MiniMax needs a complete WAV. Use natural pauses within longer turns.
@@ -292,17 +304,14 @@ class LiveDevices {
         clearTimeout(stream.timer);
         this.processing = null;
         socket.close();
+        if (this.status.mic !== "正在监听（MiniMax）") this.report("mic", "正在监听（MiniMax）");
         this.partial("");
         this.speaking(false);
         this.speechResult(input, msg.text, { confidence: msg.confidence ?? null }, false);
-        if (!this.utterance && !this.pendingUtterances.length) {
-          this.resumeOutput(this.pausedOutput);
-          this.pausedOutput = null;
-        }
         if (!this.canListen() || !this.want.mic) return;
         const next = this.pendingUtterances.shift() || (this.utterance?.voiced >= 2 && this.utterance);
         if (next) {
-          this.speaking(true);
+          this.speaking(!next.overlap);
           this.startStream(next);
         }
       }
@@ -312,27 +321,30 @@ class LiveDevices {
   speechResult(input, raw, result, draft) {
     if (!this.canListen()) return false;
     const text = this.normalize(raw?.trim() || "");
-    const key = text.replace(/[\p{P}\p{Z}\p{S}]/gu, "");
+    const comparisonKey = value => value.toLowerCase().replace(/[\p{P}\p{Z}\p{S}\s]/gu, "");
+    const key = comparisonKey(text);
     if (!key || (draft && (key.length < 2 || (result.confidence !== null && result.confidence < .53)))) return false;
     const output = this.outputAudio();
     const reference = input.overlap ?? output;
-    if (reference?.text && !input.interrupted) {
-      const playback = this.normalize(reference.text).replace(/[\p{P}\p{Z}\p{S}]/gu, "");
-      const command = /^(?:停|停一下|等一下|先等一下|开始导航|走这条|放吧|播放吧|不用了)$/;
-      const close = key.length >= 4 && key.length <= playback.length &&
-        Array.from({ length: playback.length - key.length + 1 }, (_, start) => start)
-          .some(start => Array.from(key).filter((character, i) => character !== playback[start + i]).length <= Math.floor(key.length / 4));
-      if (draft && key.length < 4) return false;
-      if (key === playback || ((playback.includes(key) || close) && (draft || key.length > playback.length / 2 || !command.test(key)))) return false;
+    if (reference?.text) {
+      const playback = comparisonKey(this.normalize(reference.text));
+      if (resemblesPlayback(key, playback)) return false;
+      if (key.length < 4) {
+        const shortCommand = /^(?:停|停一下|等一下|换|换吧|走这条|放吧|播放吧|不用了|听歌|第[一二三123][个项首家条]?)$/;
+        const responseExpected = input.context?.clarificationDelivered || input.context?.delivered;
+        const shortAnswer = responseExpected && /^(?:好|好的|好啊|好呀|行|对|确认|可以)$/.test(key);
+        if (draft || (!shortCommand.test(key) && !shortAnswer && !this.isAssistantCall(text))) return false;
+      }
+      if (!draft && result.confidence != null && result.confidence < .53) return false;
     }
-    if (output && reference?.token === output.token && !input.interrupted
-        && (result.confidence == null || result.confidence >= .53)) {
-      input.interrupted = this.interrupt(output);
+    if (draft) {
+      this.partial(text);
+      return true;
     }
-    if (draft) this.partial(text);
-    else this.heard(text, { ...result,
+    const interrupted = output && reference?.token === output.token && this.interrupt(output);
+    this.heard(text, { ...result,
       context: input.context, origin: "in_cabin", utteranceId: input.id,
-      overlappedPlayback: !!reference, interrupted: !!input.interrupted });
+      overlappedPlayback: !!reference, interrupted: !!interrupted });
     return true;
   }
 
