@@ -62,6 +62,11 @@ window.SongkranCatalog = (() => {
     return { required: tags.filter(tag => features[tag] === "required"), preferred: tags.filter(tag => features[tag] === "prefer") };
   }
 
+  function matchesItemName(item, text) {
+    const lower = text.toLowerCase();
+    return [item.name, ...(item.aliases || [])].some(alias => alias && lower.includes(alias.toLowerCase()));
+  }
+
   function constraints(category, text, previous = {}) {
     const q = {};
     if (category === "music") {
@@ -70,7 +75,7 @@ window.SongkranCatalog = (() => {
       if (matches.festive.test(text)) q.mood = "festive";
       else if (matches.calm.test(text)) q.mood = "calm";
       else if (matches.relaxed.test(text)) q.mood = "relaxed";
-      const named = [...playlists, ...tracks].find(item => text.includes(item.name));
+      const named = [...playlists, ...tracks].find(item => matchesItemName(item, text));
       if (named) q.target = named.target;
       else if (q.mood) q.target = null;
     } else {
@@ -88,20 +93,21 @@ window.SongkranCatalog = (() => {
       if (matches.water.test(text)) q.tags = ["戏水", "泼水"];
       else if (matches.quiet.test(text)) q.tags = ["安静", "民俗"];
       else if (matches.crafts.test(text)) q.tags = ["花环手作"];
-      const named = places.find(item => item.category === category && text.includes(item.name));
+      const named = places.find(item => item.category === category && matchesItemName(item, text));
       if (named) q.target = named.target;
     }
     return { ...previous, ...q };
   }
 
   function detectCategory(text) {
-    return places.find(item => text.includes(item.name))?.category ??
-      ([...playlists, ...tracks].some(item => text.includes(item.name)) ? "music" : null);
+    return places.find(item => matchesItemName(item, text))?.category ??
+      ([...playlists, ...tracks].some(item => matchesItemName(item, text)) ? "music" : null);
   }
 
   function isRefinement(category, text) {
     if (category === "music") return /换.*(?:热闹|舒缓|安静|音乐|歌|轻松)|^(?:不要有?歌词|只听纯音乐|有歌词也可以)/.test(text);
     if (category === "restaurant") {
+      if (/^(?:帮我|给我)?找一家.*(?:餐厅|饭店|店)/.test(text)) return false;
       text = text.replace(/^(?:(?:而且|并且|同时|另外|再加上|再加|还|也|那|但要)+)/, "");
       if (/^(?:要|得|必须|一定|最好|希望|尽量|优先|加|找|想|不要求|不用|换|有|能|看)/.test(text) && mentionedRestaurantTags(text).length) return true;
     }
@@ -156,12 +162,14 @@ window.SongkranCatalog = (() => {
       const item = { ...base, ...candidate, status: "ok", tags: candidate.tags };
       if (music) return {
         ...item, track: sharedAudio.track, audioSourceId: sharedAudio.id,
-        detail: candidate.kind + " · " + candidate.tags.join(" · ") + " · " + sharedAudio.label,
+        image: candidate.cover || candidate.selected?.cover || "",
+        detail: [candidate.kind, candidate.artist, candidate.tags.join(" · "), sharedAudio.label].filter(Boolean).join(" · "),
         prompt: "已选" + candidate.name + "。要播放吗？",
       };
       const parkingLabel = { available: "有停车位", unavailable: "无停车位", unknown: "停车待核实" };
       return {
         ...item,
+        image: candidate.image || "",
         detail: (category === "restaurant" ? candidate.tags.join("、") + " · " : "") +
           (candidate.distance / 1000).toFixed(1) + " 公里 · 约 " + Math.round(candidate.duration / 60) + " 分钟 · " +
           parkingLabel[candidate.parking] + " · " + candidate.opensAt + "–" + candidate.closesAt,

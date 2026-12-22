@@ -225,6 +225,8 @@
     }
 
     .album-placeholder {
+      position: relative;
+      overflow: hidden;
       width: 48px;
       height: 48px;
       border-radius: 10px;
@@ -233,6 +235,19 @@
       align-items: center;
       justify-content: center;
       color: rgba(255, 255, 255, 0.7);
+    }
+
+    .album-cover-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .album-cover-img[hidden] {
+      display: none;
     }
 
     .media-controls {
@@ -593,10 +608,11 @@
         <div class="card media-card">
           <div class="media-left">
             <div class="media-info">
-              <div class="album-placeholder">
+              <div class="album-placeholder" id="album-cover">
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
                 </svg>
+                <img class="album-cover-img" id="album-cover-img" alt="" hidden>
               </div>
               <div class="media-controls">
                 <button class="ctrl-btn" id="play-btn" title="播放/暂停">
@@ -667,13 +683,12 @@
               <path d="M12 3L4 9v12h5v-7h6v7h5V9l-8-6z"/>
             </svg>
           </button>
-          <!-- 全部应用 -->
-          <button class="dock-btn" title="应用中心">
-            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-              <rect x="4" y="4" width="6" height="6" rx="1.5"/>
-              <rect x="14" y="4" width="6" height="6" rx="1.5"/>
-              <rect x="4" y="14" width="6" height="6" rx="1.5"/>
-              <rect x="14" y="14" width="6" height="6" rx="1.5"/>
+          <!-- 家庭相册 -->
+          <button class="dock-btn" title="家庭相册">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="3"/>
+              <circle cx="8.5" cy="9" r="1.5"/>
+              <path d="m4 17 5-4 3 2 3-3 5 5"/>
             </svg>
           </button>
           <!-- 车辆设置 -->
@@ -964,7 +979,7 @@
         ['[title="智慧助手"]', "assistant-input", "", "和车内助手说话"],
         ['[title="华为音乐"]', "start-search", "music"],
         ['[title="智慧服务"]', "startup-apps"],
-        ['[title="应用中心"]', "startup-apps"],
+        ['[title="家庭相册"]', "page", "album"],
         ['[title="车辆设置"]', "open-permissions"],
         ['[title="主页"]', "page", "home"],
         ['[title="导航"]', "page", "service"],
@@ -998,7 +1013,7 @@
       });
     }
 
-    present({ visible, blocked, festival, choosing, temperature, trackName, paused }) {
+    present({ visible, blocked, festival, choosing, temperature, trackName, trackCover, paused }) {
       this.hidden = !visible;
       this.inert = blocked;
       this.toggleAttribute("festival", festival);
@@ -1009,6 +1024,19 @@
       this.media.textContent = trackName
         ? (paused ? "已暂停 · " : "正在播放 · ") + trackName
         : "当前没有播放内容";
+      const coverEl = this.shadowRoot.getElementById("album-cover-img");
+      if (coverEl) {
+        if (trackCover) {
+          if (coverEl.getAttribute("src") !== trackCover) {
+            coverEl.src = trackCover;
+            coverEl.onerror = () => { coverEl.hidden = true; };
+          }
+          coverEl.hidden = false;
+        } else {
+          coverEl.hidden = true;
+          coverEl.removeAttribute("src");
+        }
+      }
       this.playIcon.setAttribute("d", trackName && !paused
         ? "M6 19h4V5H6v14zm8-14v14h4V5h-4z" : "M8 5v14l11-7z");
       this.playButton.setAttribute("aria-label", trackName

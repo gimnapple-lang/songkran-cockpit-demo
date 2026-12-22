@@ -170,8 +170,9 @@ class LiveDevices {
 
   mountPreview(preview) {
     if (!preview) return;
-    preview.srcObject = this.media.camera.stream || null;
-    if (preview.srcObject) preview.play().catch(() => {});
+    const stream = this.media.camera.stream || null;
+    if (preview.srcObject !== stream) preview.srcObject = stream;
+    if (stream && preview.paused) preview.play().catch(() => {});
   }
 
   async unlock() {
@@ -258,7 +259,7 @@ class LiveDevices {
     if (!this.singleTurn() && !quiet && precedingSilence >= 2 && sinceSplit >= 10 && splitAt <= 66) {
       input.splits.push(splitAt);
     }
-    if (input.silent >= 5 || input.chunks.length >= 72) {
+    if (input.silent >= 4 || input.chunks.length >= 72) {
       input.ended = true;
       this.utterance = null;
       if (input.voiced >= 2 && this.processing?.input !== input && this.pendingUtterances.length < 4) {
@@ -347,8 +348,8 @@ class LiveDevices {
       if (resemblesPlayback(key, playback)) return false;
       if (key.length < 4) {
         const shortCommand = /^(?:停|停一下|等一下|换|换吧|走这条|放吧|播放吧|不用了|听歌|第[一二三123][个项首家条]?)$/;
-        const responseExpected = input.context?.clarificationDelivered || input.context?.delivered;
-        const shortAnswer = responseExpected && /^(?:好|好的|好啊|好呀|行|对|确认|可以)$/.test(key);
+        const responseExpected = input.context?.clarificationDelivered || input.context?.delivered || input.context?.albumRedrawPending;
+        const shortAnswer = responseExpected && /^(?:好|好的|好啊|好呀|行|对|确认|可以|开始|采用|放弃|取消)$/.test(key);
         if (draft || (!shortCommand.test(key) && !shortAnswer && !this.isAssistantCall(text))) return false;
       }
       if (!draft && result.confidence != null && result.confidence < .53) return false;

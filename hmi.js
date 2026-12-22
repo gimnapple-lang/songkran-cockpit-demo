@@ -54,7 +54,7 @@ function initialState(greeted = false) {
     sessionId: "demo-" + (crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(3)), n => n.toString(36)).join("-")),
     page: openAlbumOnLoad ? "album" : "home", albumReturnPage: "home", frameIndex: null, browsingPhotoId: null, modal: "", vehicle: "parked", stage: "departure",
     sound: true, priority: "free", network: true, greeted: greeted || openAlbumOnLoad, companionDismissed: false,
-    cabinTemp: data.cockpit.cabinTemp, mediaVolume: data.cockpit.mediaVolume,
+    cabinTemp: data.cockpit.cabinTemp, mediaVolume: data.cockpit.mediaVolume, activeScene: "silent",
     market: query.get("market") ?? data.festival.market,
     trialEligible: query.has("eligible") ? query.get("eligible") === "1" : data.trial.eligible,
     localDate: query.get("date") ?? data.festival.localDate, albumWindow: null,
@@ -72,6 +72,7 @@ function initialState(greeted = false) {
     explicitVoiceActive: false, explicitVoiceTimer: null, cloudSpeech: false, cloudState: "checking",
     nameAttentionUntil: 0,
     autoStartCloudSpeech: !acceptance && !openAlbumOnLoad,
+    cameraPipOpen: !acceptance, photoToast: null, photoFlash: false, albumRedraw: null,
     albumSelectionTouched: false, albumOutput: "", albumExporting: false,
     photoMode: "调色", grid: false,
 
@@ -82,6 +83,8 @@ let s = initialState();
 let speechToken = 0;
 let toastTimer;
 let captionTimer;
+let photoToastTimer;
+let photoFlashTimer;
 let speechOutput = null;
 let replyRequest = null;
 let replyUrl = null;
@@ -97,7 +100,9 @@ function photoAsset(id) {
 }
 
 function frameFor(slot) {
-  return slot.photo || photoAsset(slot.id);
+  const base = slot.photo || photoAsset(slot.id);
+  if (!base) return base;
+  return slot.aiImage ? { ...base, image: slot.aiImage } : base;
 }
 
 const devices = new LiveDevices({
@@ -153,7 +158,8 @@ const devices = new LiveDevices({
   },
   context: () => ({ session: s, helpRevision: s.purposeRevision.help, advice: s.advice, revision: s.advice?.revision,
     delivered: s.advice?.delivered, navTask: s.navTask, modal: s.modal, clarification: s.featureClarification,
-    clarificationDelivered: s.featureClarification?.delivered, nameAttentionUntil: s.nameAttentionUntil }),
+    clarificationDelivered: s.featureClarification?.delivered, nameAttentionUntil: s.nameAttentionUntil,
+    albumRedrawPending: Boolean(s.albumRedraw && ["confirm", "preview"].includes(s.albumRedraw.status)) }),
   gesture: () => takeLivePhoto(true, "gesture"),
   frameObserved: () => detectVisualHighlight(),
   canListen: () => s.cloudSpeech && (enabled("help") || s.explicitVoiceActive) && audioSafe() && !document.hidden,
@@ -391,7 +397,7 @@ function candidateIds() {
 
 function addLiveCandidate(frame, stage, kind, revision) {
   const id = "live-" + (++s.photoSequence);
-  const asset = { ...frame, stage, time: new Intl.DateTimeFormat("zh-CN", {
+  const asset = { ...frame, id, stage, time: new Intl.DateTimeFormat("zh-CN", {
     hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }).format(new Date()), title: stageNames[stage] + (kind === "highlight" ? "高光候选" : "实拍"),
     event: id, manual: kind !== "highlight", kind, session: s.sessionId, purpose: "album", revision,
@@ -444,6 +450,7 @@ async function takeLivePhoto(manual, kind = manual ? "manual" : "highlight", sam
     const kept = addLiveCandidate(frame, stage, kind, revision);
     if (manual && kept) {
       const caption = acceptance ? "已拍下，回程驻车后可查看" : "照片已加入家庭相册";
+      showPhotoToast(s.livePhoto, kind);
       setToast(caption);
       if (!speechOutput) say(caption);
     } else if (manual) setToast("本次候选已满，请先保存或删除候选。");
@@ -453,10 +460,41 @@ async function takeLivePhoto(manual, kind = manual ? "manual" : "highlight", sam
     active.takingPhoto = false;
     if (s === active) {
       compileAlbum();
-      if (s.page === "album") render();
-      else refreshDevices();
+      render();
     }
   }
+}
+
+function showPhotoToast(asset, kind = "manual") {
+  if (!asset) return;
+  clearTimeout(photoToastTimer);
+  clearTimeout(photoFlashTimer);
+  const liveCount = s.liveFrames.size;
+  s.photoFlash = true;
+  s.photoToast = {
+    id: asset.id,
+    src: asset.src,
+    kind,
+    title: kind === "gesture" ? "手势拍照成功" : "拍照成功",
+    subtitle: acceptance ? "已拍下，回程驻车后可查看" : `已加入家庭相册 · 本次共 ${liveCount} 张实拍`,
+    canView: !acceptance || canBrowseAlbum(),
+  };
+  photoFlashTimer = setTimeout(() => {
+    if (!s.photoFlash) return;
+    s.photoFlash = false;
+    const flash = app.querySelector(".cabin-pip-flash");
+    if (flash) flash.classList.remove("active");
+  }, 260);
+  photoToastTimer = setTimeout(() => {
+    if (s.photoToast?.id !== asset.id) return;
+    s.photoToast = null;
+    app.querySelector(".photo-captured-toast")?.remove();
+  }, 4800);
+}
+
+function dismissPhotoToast() {
+  clearTimeout(photoToastTimer);
+  s.photoToast = null;
 }
 
 function detectVisualHighlight() {
@@ -551,6 +589,7 @@ function setVehicle(mode) {
     if (mode === "driving" && s.stage === "departure") s.stage = "outbound";
   }
   if (!parked()) {
+    clearAlbumRedraw();
     if (acceptance) {
       if (s.page === "album") s.page = s.albumReturnPage;
       s.frameIndex = null;
@@ -682,24 +721,38 @@ async function resolveFeatureClarification(accepted, followup = "", choice = "")
     const topic = pending.topic;
     if (accepted && valid && pending.delivered && currentCabinTopic(topic)) {
       if (pending.kind === "options") {
-        if (!pending.options.some(option => option.value === choice)) {
+        const picked = pending.options.find(option => option.value === choice);
+        if (!picked) {
           scheduleCabinDialogue(topic);
           return render();
         }
         topic.acceptedService = choice;
+        topic.acceptedOptionLabel = picked.label || "";
       }
       if (pending.kind === "offer") topic.acceptedService = pending.service;
-      if (pending.kind === "reference") topic.confirmedReference = pending.reference;
+      if (pending.kind === "reference") {
+        topic.confirmedReference = pending.reference;
+        topic.updatedSlots = [...(topic.updatedSlots || []), {
+          key: pending.slotKey || (pending.reference === "current_navigation" ? "road_segment" : "area"),
+          value: pending.reference, source: "user_utterance",
+        }];
+      }
       if (pending.kind === "feature") {
         topic.turns = topic.turns.map(turn => {
           const hint = data.catalog.featureSpeechCandidate(turn.text);
           return hint?.tag === pending.tag ? { ...turn, text: hint.corrected, cues: CabinDialogue.cues(hint.corrected) } : turn;
         });
+        topic.updatedSlots = [...(topic.updatedSlots || []), {
+          key: "dining_feature_required", value: pending.tag, source: "user_utterance",
+        }];
       }
       if (followup) topic.turns.push({ id: ++topic.revision, text: followup, cues: CabinDialogue.cues(followup) });
       topic.engaged = true;
       topic.expiresAt = Date.now() + data.timing.dialogueTopicMs;
-      event("intent_decision", { purpose: "help", payload: { reason_code: "dialogue_question_accepted", question_round: topic.questions } });
+      event("intent_decision", { purpose: "help", payload: {
+        reason_code: "dialogue_question_accepted", question_round: topic.questions,
+        ...(topic.updatedSlots?.length ? { updated_slot_keys: topic.updatedSlots.map(item => item.key) } : {}),
+      } });
       await considerCabinDialogue(topic);
     } else if (topic === s.cabinTopic) {
       event("intent_decision", { purpose: "help", payload: {
@@ -746,12 +799,21 @@ function collectCabinTurn(text, info) {
   if (topic?.turns.length && topic.fromMic !== fromMic) { clearCabinDialogue(); topic = null; }
   const cues = CabinDialogue.cues(text);
   if (info.overlappedPlayback) return CabinDialogue.hasCue(cues) || !!topic;
-  if (cues.excluded) {
+  if (cues.cancelled) {
     if (s.advice?.item.dialogue && !s.advice.outcome) closeAdvice("reject");
     else if (!topic?.offered) clearCabinDialogue();
     return CabinDialogue.hasCue(cues) || !!topic;
   }
-  if (!info.addressed && !topic?.addressed && !CabinDialogue.hasCue(cues) &&
+  const keepActiveTopic = Boolean(topic && fromMic && !rulesOnly && !topic.offered);
+  if (cues.excluded && !keepActiveTopic) {
+    if (cues.nonCurrent && !cues.cancelled) {
+      s.lastBackgroundTurn = { text, ts: Date.now() };
+    }
+    if (s.advice?.item.dialogue && !s.advice.outcome) closeAdvice("reject");
+    else if (!topic?.offered) clearCabinDialogue();
+    return CabinDialogue.hasCue(cues) || !!topic;
+  }
+  if (!info.addressed && !topic?.addressed && !CabinDialogue.hasCue(cues) && !keepActiveTopic &&
       !(topic && (cues.plan || cues.agree || cues.preference))) {
     if (topic && !topic.offered) clearCabinDialogue();
     return false;
@@ -762,6 +824,12 @@ function collectCabinTurn(text, info) {
   if (!topic) {
     topic = { id: ++s.cabinSequence, turns: [], revision: 0, navTask: s.navTask, route: s.activeRoute,
       helpRevision: s.purposeRevision.help, provider: s.serviceProvider, expiresAt: 0, fromMic, questions: 0 };
+    if (fromMic && !rulesOnly && s.lastBackgroundTurn && Date.now() - s.lastBackgroundTurn.ts < 15000 &&
+        /再去|那家|那首|那个|店叫什么|上次那/.test(text)) {
+      const bgText = s.lastBackgroundTurn.text;
+      topic.turns.push({ id: ++topic.revision, text: bgText, cues: { ...CabinDialogue.cues(bgText), useful: bgText } });
+    }
+    s.lastBackgroundTurn = null;
     s.cabinTopic = topic;
   }
   if (info.utteranceId != null && topic.turns.some(turn => turn.utteranceId === info.utteranceId)) return true;
@@ -772,7 +840,7 @@ function collectCabinTurn(text, info) {
   topic.turns = topic.turns.slice(-data.timing.dialogueMaxTurns);
   topic.request?.abort();
   topic.expiresAt = Date.now() + data.timing.dialogueTopicMs;
-  scheduleCabinDialogue(topic);
+  scheduleCabinDialogue(topic, topic.addressed ? 50 : data.timing.dialogueQuietMs);
   return true;
 }
 
@@ -822,6 +890,59 @@ function replyToCabin(topic, message) {
   render();
 }
 
+function applyVehicleControl(control) {
+  if (!control || !control.target || control.target === "unclear") {
+    return { ok: false, message: data.assistant.persona?.scenes?.vehicle_control?.fallback || "好的，请告诉我您想调整的温度或音量。" };
+  }
+  s.activeScene = "vehicle_control";
+  if (control.target === "cabin_temp") {
+    const num = Number(control.value);
+    const delta = Number.isFinite(num) && num > 0 ? num : 2;
+    let next = s.cabinTemp;
+    if (control.action === "set" && Number.isFinite(num)) next = num;
+    else if (control.action === "up") next = s.cabinTemp + delta;
+    else if (control.action === "down") next = s.cabinTemp - delta;
+    else return { ok: false, message: "好的，您想把空调调到几度呢？" };
+    next = Math.round(Math.max(16, Math.min(32, next)) * 2) / 2;
+    s.cabinTemp = next;
+    const display = Number.isInteger(next) ? `${next}` : next.toFixed(1);
+    const message = control.action === "set" ? `好的，温度已为您调到 ${display} 度。`
+      : control.action === "up" ? `好的，已为您调高到 ${display} 度。`
+      : `好的，已为您调低到 ${display} 度。`;
+    event("vehicle_control_executed", { purpose: "help", payload: { target: "cabin_temp", action: control.action, value: next, scene: "vehicle_control" } });
+    return { ok: true, message };
+  }
+  if (control.target === "media_volume") {
+    const num = Number(control.value);
+    const delta = Number.isFinite(num) && num > 0 ? num : 10;
+    let next = s.mediaVolume;
+    if (control.action === "mute") next = 0;
+    else if (control.action === "set" && Number.isFinite(num)) next = num;
+    else if (control.action === "up") next = s.mediaVolume + delta;
+    else if (control.action === "down") next = s.mediaVolume - delta;
+    else return { ok: false, message: "好的，您想把音量调到多少呢？" };
+    next = Math.round(Math.max(0, Math.min(100, next)));
+    s.mediaVolume = next;
+    refreshVolume();
+    const message = control.action === "mute" ? "好的，媒体已为您静音。"
+      : `好的，音量已为您调到 ${next}%。`;
+    event("vehicle_control_executed", { purpose: "help", payload: { target: "media_volume", action: control.action, value: next, scene: "vehicle_control" } });
+    return { ok: true, message };
+  }
+  return { ok: false, message: "好的，请告诉我您想调整的温度或音量。" };
+}
+
+function controlFromSlots(decision, latestText) {
+  const slots = Array.isArray(decision.slots) ? decision.slots : [];
+  const trusted = slot => slot && (slot.source === "user_utterance" || slot.source === "vehicle_context");
+  const get = key => slots.find(slot => slot.key === key && trusted(slot) && slot.value != null)?.value;
+  const target = get("control_target") || (decision.reference !== "unclear" ? decision.reference : null);
+  const action = get("control_action");
+  const value = get("control_value");
+  if (target && action) return { target, action, value };
+  return CabinDialogue.vehicleControl(latestText);
+}
+
 function canCheckCurrentRoute() {
   return s.navTask === data.navigation.taskId && s.activeRoute === data.navigation.original && !s.place;
 }
@@ -834,31 +955,46 @@ async function inferCabinIntent(topic, request) {
     const previousCulture = !culture && previous && cultureEntry(previous.text);
     const followup = previousCulture?.followup?.test(cultureQuestion(latest.text));
     if (culture || followup) {
-      return { intent: "chat", engine: "local_rules", confidence: 1,
-        reply: culture ? culture.reply : previousCulture.followupReply };
+      return { intent: "chat", scene: "chat", reference: "none", selection: [latest.id], engine: "local_rules", confidence: 1,
+        slots: [], missing_required_slots: [], reply: culture ? culture.reply : previousCulture.followupReply,
+        persona_version: "th_eva_agent_v1" };
+    }
+    const control = CabinDialogue.vehicleControl(latest.text);
+    if (control && (!topic.fromMic || rulesOnly || !s.network)) {
+      return { intent: "vehicle_control", scene: "vehicle_control", reference: control.target,
+        selection: [latest.id], engine: "local_rules", confidence: 1,
+        slots: control.slots, missing_required_slots: [], persona_version: "th_eva_agent_v1" };
     }
   }
   const baseline = CabinDialogue.ruleDecision(topic.turns);
   if (CabinDialogue.unsupported(latest.text)) {
-    return { intent: topic.addressed ? "unsupported" : "wait", engine: "local_rules", confidence: 1 };
+    return { intent: topic.addressed ? "unsupported" : "wait", scene: topic.addressed ? "boundary" : "silent", reference: "none",
+      selection: topic.addressed ? [latest.id] : [], engine: "local_rules", confidence: 1,
+      slots: [], missing_required_slots: [], persona_version: "th_eva_agent_v1" };
   }
-  const invitation = baseline.intent === "wait" && CabinDialogue.invitation(latest.cues);
+  const useCloud = Boolean(topic.fromMic && !rulesOnly && s.network && s.cloudSpeech && devices.speechAvailable);
+  const invitation = !useCloud && baseline.intent === "wait" && CabinDialogue.invitation(latest.cues);
   if (invitation && (invitation !== "reroute" || canCheckCurrentRoute())) {
-    return { intent: invitation, engine: "local_rules", offer: true, confidence: 1,
-      reference: invitation === "reroute" ? "current_navigation" : "none", selection: [latest.id] };
+    return { intent: invitation, scene: CabinDialogue.sceneForIntent(invitation), engine: "local_rules", offer: true, confidence: 1,
+      reference: invitation === "reroute" ? "current_navigation" : "none", selection: [latest.id],
+      slots: invitation === "reroute" ? [{ key: "road_segment", value: "current_navigation", source: "vehicle_context", evidence_ref: "navigation" }] : [],
+      missing_required_slots: invitation === "music" ? ["service_choice"] : [], persona_version: "th_eva_agent_v1" };
   }
   if (!topic.fromMic || rulesOnly || !s.network) {
-    if (baseline.intent === "wait" && topic.addressed) return { intent: "chat", engine: "local_rules", confidence: 1 };
+    if (baseline.intent === "wait" && topic.addressed) {
+      return { intent: "chat", scene: "chat", reference: "none", selection: [latest.id], engine: "local_rules", confidence: 1,
+        slots: [], missing_required_slots: [], persona_version: "th_eva_agent_v1" };
+    }
     return { ...baseline, engine: "local_rules" };
   }
   if (!s.cloudSpeech || !devices.speechAvailable || !s.network) return null;
-  const turns = topic.turns.map(turn => ({ id: turn.id, text: turn.cues.useful.slice(0, 200) })).filter(turn => turn.text);
+  const turns = topic.turns.map(turn => ({ id: turn.id, text: (turn.cues.useful || turn.text).slice(0, 200) })).filter(turn => turn.text);
   if (!turns.length) return null;
   const response = await devices.voiceFetch("/device/dialogue", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ turns, context: { navigation: Boolean(s.navTask),
       playback: Boolean(s.track && !player.paused), ...(topic.addressed ? { addressed: true } : {}) } }),
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(9000)]),
+    signal: AbortSignal.any([request.signal, AbortSignal.timeout(25000)]),
   });
   if (!response.ok) throw new Error("model_unavailable");
   const decision = await response.json();
@@ -899,8 +1035,14 @@ async function considerCabinDialogue(topic) {
     scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
     return;
   }
+  if (topic.inflight) {
+    await topic.inflight;
+    return;
+  }
   const request = new AbortController();
   topic.request = request;
+  let releaseInflight;
+  topic.inflight = new Promise(resolve => { releaseInflight = resolve; });
   try {
     if (!topic.inference) {
       const decision = await inferCabinIntent(topic, request);
@@ -914,6 +1056,9 @@ async function considerCabinDialogue(topic) {
       scheduleCabinDialogue(topic, data.timing.dialogueTopicMs);
     }
     return;
+  } finally {
+    topic.inflight = null;
+    releaseInflight?.();
   }
   if (!currentCabinTopic(topic) || request.signal.aborted || (topic.fromMic && !s.cloudSpeech)) return;
   // Subsequent turns keep their own inference. Ignore an old response even when the topic ID is unchanged.
@@ -928,14 +1073,31 @@ async function considerCabinDialogue(topic) {
     } });
     return;
   }
+  s.activeScene = decision.scene || CabinDialogue.sceneForIntent(decision.intent);
   if (decision.intent === "chat" || decision.intent === "unsupported") {
     if (topic.addressed) {
-      const booking = CabinDialogue.unsupported(topic.turns.at(-1).text) === "booking";
-      const message = decision.intent === "chat" ? decision.reply || "我在听，您可以接着说。"
-        : booking ? "订座需要联系餐厅。您需要的话，我可以帮您查附近餐厅的位置和营业信息。"
-        : "这个请求暂时超出车机的服务范围。我可以查路线、找餐厅或节日活动，也可以推荐音乐。";
+      const unsupportedKind = CabinDialogue.unsupported(topic.turns.at(-1).text);
+      const message = decision.intent === "chat"
+        ? decision.reply || data.assistant.persona?.scenes?.chat?.fallback || "我在听呢，您慢慢说就好。"
+        : decision.reply
+          || (unsupportedKind === "booking" ? "不好意思，订座需要直接联系餐厅哦。需要的话，我可以帮您查附近餐厅的位置和营业信息。"
+          : unsupportedKind === "hardware" ? "不好意思，车窗和座椅暂时还不能语音控制哦。空调温度和媒体音量我可以随时帮您调。"
+          : data.assistant.persona?.scenes?.boundary?.fallback || "不好意思，这项暂时还超出我的服务范围。路线、餐厅、活动、音乐或者调温度音量，我都可以帮您处理哦。");
       replyToCabin(topic, message);
     }
+    return;
+  }
+  if (topic.acceptedService === "vehicle_control" || decision.intent === "vehicle_control") {
+    if (!topic.addressed && topic.acceptedService !== "vehicle_control") return;
+    const latestText = (topic.acceptedOptionLabel ? topic.acceptedOptionLabel + "。" : "") + (topic.turns.at(-1)?.text || "");
+    const control = controlFromSlots(decision, latestText) || (
+      /调高|暖|冷/.test(latestText) ? { target: "cabin_temp", action: "up", value: "2" } :
+      /调低|凉|热/.test(latestText) ? { target: "cabin_temp", action: "down", value: "2" } :
+      /静音/.test(latestText) ? { target: "media_volume", action: "mute", value: "0" } :
+      /小声|调小/.test(latestText) ? { target: "media_volume", action: "down", value: "10" } : null
+    );
+    const outcome = applyVehicleControl(control);
+    replyToCabin(topic, outcome.message);
     return;
   }
   if (!Array.isArray(decision.selection) || decision.selection.length === 0 ||
@@ -947,47 +1109,89 @@ async function considerCabinDialogue(topic) {
     return;
   }
 
+  const decisionSlots = Array.isArray(decision.slots) ? decision.slots : [];
+  const missingSlots = Array.isArray(decision.missing_required_slots) ? decision.missing_required_slots : [];
+  const dynamicOptions = Array.isArray(decision.suggested_options)
+    ? decision.suggested_options.filter(o => o && o.service && o.label).slice(0, 2)
+    : [];
+  const trustedSlot = slot => slot && (slot.source === "user_utterance" || slot.source === "vehicle_context");
   const service = topic.acceptedService || decision.intent;
-  const text = topic.turns.map(turn => turn.cues.useful).join("。");
-  const restaurant = service === "restaurant" ? CabinDialogue.structure(topic.turns) : null;
+  const text = topic.turns.map(turn => turn.cues.useful || turn.text).join("。");
   const road = service === "traffic" || service === "reroute";
-  const reference = topic.confirmedReference || (decision.offer && service === "activity" ? "nearby" : decision.reference);
+  const areaSlot = !road ? decisionSlots.find(slot => slot.key === "area" && trustedSlot(slot) && slot.value) : null;
+  const reference = topic.confirmedReference || ((decision.offer || topic.acceptedService) && service === "activity" ? "nearby" : areaSlot?.value || decision.reference);
+  const explicitFuture = /明天|后天|下周|明年|过几天|改天|下次|放假再来/.test(text);
+  if (decisionSlots.some(slot => slot.key === "time_scope" && trustedSlot(slot) &&
+      (slot.value === "past" || (slot.value === "future" && (!road || reference !== "current_navigation" || explicitFuture))))) {
+    event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "slot_time_not_current" } });
+    return;
+  }
   if (!s.network) {
     if (topic.addressed || topic.engaged) replyToCabin(topic, "服务暂时离线，等连上后可以再试。");
+    return;
+  }
+  if (missingSlots.includes("service_choice") && !topic.acceptedService && !decision.offer) {
+    if (dynamicOptions.length >= 2) {
+      askDialogueQuestion(topic, {
+        kind: "options",
+        service: dynamicOptions[0].service,
+        prompt: decision.reply || `您想${dynamicOptions[0].label}，还是${dynamicOptions[1].label}呢？`,
+        options: dynamicOptions.map(o => ({ value: o.service, label: o.label })),
+      });
+      return;
+    }
+    event("intent_decision", { purpose: "help", payload: { allowed: false, reason_code: "service_choice_unresolved" } });
     return;
   }
   if (decision.offer && !topic.acceptedService) {
     if (service === "reroute" && !canCheckCurrentRoute()) return;
     if (service === "music") {
       askDialogueQuestion(topic, { kind: "options", service,
-        prompt: topic.questions ? "您想听歌，还是看看附近的热闹活动？" :
-          "想听点欢快的音乐，还是去附近热闹的地方逛逛？",
+        prompt: topic.questions ? "您想听歌，还是看看附近的热闹活动呢？" :
+          decision.reply || "车里有点安静，想听首轻快有氛围的歌，还是去附近热闹的地方逛逛？",
         options: [{ value:"music", label:"听欢快音乐" }, { value:"activity", label:"找热闹的地方" }],
       });
     } else {
       askDialogueQuestion(topic, { kind: "offer", service, label: "查备选路线",
-        prompt: "这段确实不太好走。您想看看有没有更快的路线吗？" });
+        prompt: decision.reply || "前方有点堵，别着急～要我帮您看看有没有更快的路线吗？" });
     }
     return;
   }
-  if (service === "restaurant" && (!restaurant || !CabinDialogue.structure(evidence))) return;
+  const fromLlm = decision.engine === "minimax";
+  let restaurant = service === "restaurant" ? CabinDialogue.structure(topic.turns) : null;
+  if (service === "restaurant" && !restaurant && (fromLlm || topic.acceptedService === "restaurant")) {
+    const c = data.catalog.constraints("restaurant", text);
+    const pSlot = decisionSlots.find(slot => slot.key === "parking" && trustedSlot(slot));
+    const kSlot = decisionSlots.find(slot => slot.key === "kids" && trustedSlot(slot));
+    restaurant = {
+      text,
+      parking: pSlot ? (pSlot.value === "none" ? null : pSlot.value) : null,
+      near: areaSlot?.value || "nearby",
+      children: kSlot ? Boolean(kSlot.value) : c.kids === true,
+      restaurantFeatures: c.restaurantFeatures || {},
+      turns: topic.turns.map(({ text: t, id }) => ({ text: t, id })),
+    };
+  }
+  if (service === "restaurant" && !restaurant) return;
   if (road) {
     // This Demo has verified mock road facts only for the original route.
-    if (!evidence.some(turn => turn.cues.road) || !canCheckCurrentRoute()) {
+    if ((!fromLlm && !topic.acceptedService && !evidence.some(turn => turn.cues.road)) || !canCheckCurrentRoute()) {
       if (topic.engaged || topic.addressed) replyToCabin(topic, "目前没有可核实的路线信息，我先保持当前导航。");
       return;
     }
     const unclearRoad = /那段|那条|别处|其他路段/.test(text) && !/前面|前方|当前|这里|这边/.test(text);
-    if (reference !== "current_navigation" || (unclearRoad && !topic.confirmedReference)) {
-      askDialogueQuestion(topic, { kind: "reference", reference: "current_navigation",
+    const missingRoad = missingSlots.includes("road_segment") && !topic.confirmedReference;
+    if (reference !== "current_navigation" || missingRoad || (unclearRoad && !topic.confirmedReference)) {
+      askDialogueQuestion(topic, { kind: "reference", reference: "current_navigation", slotKey: "road_segment",
         prompt: "您说的是当前导航这条路线吗？", label: "当前路线" });
       return;
     }
   } else if (service === "restaurant" || service === "activity") {
-    if (service === "activity" && !topic.acceptedService && !evidence.some(turn => turn.cues.activity)) return;
+    if (service === "activity" && !fromLlm && !topic.acceptedService && !evidence.some(turn => turn.cues.activity)) return;
     const locationOutsideNearby = /目的地附近|到了再找|终点附近|沿路|顺路/.test(text);
-    if (reference !== "nearby" || (locationOutsideNearby && !topic.confirmedReference)) {
-      askDialogueQuestion(topic, { kind: "reference", reference: "nearby",
+    const missingArea = missingSlots.includes("area") && !topic.confirmedReference;
+    if (reference !== "nearby" || missingArea || (locationOutsideNearby && !topic.confirmedReference)) {
+      askDialogueQuestion(topic, { kind: "reference", reference: "nearby", slotKey: "area",
         prompt: "目前可以查当前位置附近。要按附近找吗？", label: "当前位置附近" });
       return;
     }
@@ -997,15 +1201,59 @@ async function considerCabinDialogue(topic) {
         prompt: "您是想找有" + feature.tag + "的餐厅吗？", label: "按" + feature.tag + "筛选" });
       return;
     }
-  } else if (!evidence.some(turn => turn.cues.music) || (reference === "playback" && (!s.track || player.paused))) return;
+  } else if ((!fromLlm && !topic.acceptedService && !evidence.some(turn => turn.cues.music)) || (reference === "playback" && (!s.track || player.paused))) return;
 
-  // Keep explicit constraints from relevant turns even when the model only cites the request.
+  // Merge verified slots via controlled catalog tag normalizer ("菜单翻译小词典").
+  const mapActivityTags = raw => {
+    const value = String(raw || "");
+    const mapped = [];
+    if (/泼水|玩水|戏水/.test(value)) mapped.push("戏水", "泼水");
+    if (/室内|有棚|避雨|不怕下雨/.test(value)) mapped.push("室内");
+    if (/安静|不挤|避开拥挤|人少/.test(value)) mapped.push("安静");
+    if (/民俗|浴佛|祈福/.test(value)) mapped.push("民俗", "浴佛祈福");
+    if (/花环|手作|手工/.test(value)) mapped.push("花环手作");
+    if (/热闹/.test(value)) mapped.push("热闹");
+    if (/花灯|傍晚/.test(value)) mapped.push("花灯");
+    if (/户外|草坪/.test(value)) mapped.push("户外");
+    return [...new Set(mapped)];
+  };
   const criteria = restaurant ? { now: true, parking: restaurant.parking, kids: restaurant.children,
-    restaurantFeatures: restaurant.restaurantFeatures } : service === "activity" ?
+    restaurantFeatures: { ...(restaurant.restaurantFeatures || {}) } } : service === "activity" ?
     { now: true, ...(decision.offer ? { tags: ["热闹"] } : {}) } :
     service === "music" && decision.offer ? { mood: "festive" } : {};
+  for (const slot of decisionSlots) {
+    if (!trustedSlot(slot) || slot.value == null) continue;
+    if (service === "restaurant") {
+      if (slot.key === "parking" && !criteria.parking && slot.value !== "none") criteria.parking = slot.value;
+      if (slot.key === "kids" && slot.value === true) criteria.kids = true;
+      if (slot.key === "dining_feature_required" || slot.key === "dining_feature_prefer") {
+        const mode = slot.key === "dining_feature_required" ? "required" : "prefer";
+        const val = String(slot.value);
+        if (/停车|车位/.test(val)) {
+          if (!criteria.parking) criteria.parking = mode;
+        } else if (/儿童|小孩|孩子|亲子/.test(val) && !/儿童餐|小孩餐|孩子餐|儿童套餐/.test(val)) {
+          criteria.kids = true;
+        } else {
+          for (const tag of data.catalog.mentionedRestaurantTags(val)) {
+            if (!criteria.restaurantFeatures[tag]) criteria.restaurantFeatures[tag] = mode;
+          }
+        }
+      }
+    } else if (service === "activity") {
+      if (slot.key === "kids" && slot.value === true) criteria.kids = true;
+      if (slot.key === "activity_tag") {
+        const val = String(slot.value);
+        if (/亲子|孩子|小孩|儿童/.test(val)) criteria.kids = true;
+        const mapped = mapActivityTags(val);
+        if (mapped.length) criteria.tags = [...new Set([...(criteria.tags || []), ...mapped])];
+      }
+    } else if (service === "music") {
+      if (slot.key === "music_mood" && !criteria.mood) criteria.mood = slot.value;
+      if (slot.key === "no_lyrics" && slot.value === true) criteria.noLyrics = true;
+    }
+  }
   await simulateSpeech({ service, text: restaurant ? "" : text, intent: "implicit", dialogue: topic,
-    engine: decision.engine, catalogContext: { criteria } });
+    engine: decision.engine, slots: decisionSlots, missing_required_slots: missingSlots, catalogContext: { criteria } });
   render();
 }
 
@@ -1144,8 +1392,8 @@ async function simulateSpeech(item) {
 function speakAdvice(a) {
   const { tool } = a;
   if (a.origin === "proactive" && !a.delivered) {
-    say(tool.prompt, () => markDialogueDelivered(a, "voice"));
-    if (parked()) {
+    const spoken = say(tool.prompt, () => markDialogueDelivered(a, "voice"));
+    if (parked() || !spoken) {
       render();
       if (document.querySelector(".search-results, .voice-card")) markDialogueDelivered(a, "ui");
     }
@@ -1438,7 +1686,10 @@ function saveAlbum() {
     if (s.failSave) { s.failSave = false; throw new Error("scripted_write_error"); }
     const album = { date: data.festival.localDate, trip: data.festival.trip, slots: s.draft.map(item => {
       const frame = s.liveFrames.get(item.id);
-      return frame ? { ...item, photo: { image: frame.image, title: frame.title, stage: frame.stage, time: frame.time } } : { ...item };
+      const base = frame ? { ...item, photo: { image: frame.image, title: frame.title, stage: frame.stage, time: frame.time } } : { ...item };
+      if (item.aiImage) base.aiImage = item.aiImage;
+      if (item.aiKeywords) base.aiKeywords = item.aiKeywords;
+      return base;
     }) };
     if (s.albumOutput) album.output = s.albumOutput;
     localStorage.setItem(storageKey, JSON.stringify(album));
@@ -1494,6 +1745,10 @@ const iconPaths = {
   warmer: '<path d="m9 5 7 7-7 7z" fill="currentColor" stroke="none"/>',
   tune: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   log: '<path d="M5 6h14M5 12h14M5 18h14"/>',
+  camera: '<path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h2l1.4-2h4.2l1.4 2h2A2.5 2.5 0 0 1 20 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5z"/><circle cx="12" cy="13" r="3.5"/>',
+  check: '<path d="m5 12.5 4.2 4.2L19 7"/>',
+  minimize: '<path d="M6 12h12"/>',
+  sparkle: '<path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',
 };
 const icon = name => '<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + iconPaths[name] + "</svg>";
 const button = (label, action, options = {}) => {
@@ -1569,9 +1824,10 @@ function playerCard() {
   const track = s.track;
   const label = track ? (player.paused ? "已暂停" : "正在播放") : "车载音乐";
   if (!parked() && !track) return "";
+  const coverUrl = track?.image || track?.cover || "";
   return `<section class="player-card" aria-label="车载音响" id="cockpit-player">
-    <span class="media-cover">${icon("music")}</span>
-    <div class="media-info"><small>${label}</small>${track ? '<strong>' + e(track.name) + '</strong>' : ''}</div>
+    <span class="media-cover">${icon("music")}${coverUrl ? `<img class="media-cover-img" src="${e(coverUrl)}" alt="" onerror="this.remove()">` : ""}</span>
+    <div class="media-info"><small>${label}${track?.artist ? " · " + e(track.artist) : ""}</small>${track ? '<strong>' + e(track.name) + '</strong>' : ''}</div>
     ${parked() ? track
       ? button(player.paused ? "继续播放" : "暂停", "toggle-player", { cls: "media-button", symbol: player.paused ? "play" : "pause" })
       : button("找音乐", "start-search", { value: "music", cls: "media-button", symbol: "play" }) : ""}
@@ -1643,7 +1899,7 @@ function resultDescription(item, category) {
     return {
       kind: item.kind, highlight: playlist ? playable + " 首可播" : item.genre,
       tags: (playlist ? item.tags : item.scenes).join(" · "),
-      meta: playlist ? "首播曲目 · " + item.selected.name : item.hasLyrics ? "有歌词" : "纯音乐",
+      meta: playlist ? "首播曲目 · " + item.selected.name : [item.artist, item.hasLyrics ? "有歌词" : "纯音乐"].filter(Boolean).join(" · "),
       side: "", detail: item.detail,
     };
   }
@@ -1658,8 +1914,8 @@ function resultDescription(item, category) {
   const tags = item.tags.join(" · ");
   return {
     kind, highlight: distance, tags, side: time,
-    meta: [item.opensAt + "–" + item.closesAt, parking].filter(Boolean).join(" · "),
-    detail: [distance, time, parking].filter(Boolean).join(" · "),
+    meta: [item.area, item.opensAt + "–" + item.closesAt, parking].filter(Boolean).join(" · "),
+    detail: [item.signature, distance, time, parking].filter(Boolean).join(" · "),
   };
 }
 
@@ -1677,10 +1933,11 @@ function searchResults(a) {
   const descriptions = items.map(item => resultDescription(item, category));
   const rows = items.map((item, index) => {
     const info = descriptions[index];
+    const thumbUrl = item.image || item.cover || "";
     return `<li><button type="button" class="search-result service-item" data-action="select-search-result"
       data-value="${e(item.target)}" aria-pressed="${index === active}" ${disabled}>
       <span class="result-index">${index + 1}</span>
-      <span class="item-thumb cover-${index % 4}">${e(info.kind)}</span>
+      <span class="item-thumb cover-${index % 4}">${thumbUrl ? `<img class="item-thumb-img" src="${e(thumbUrl)}" alt="" onerror="this.remove()">` : ""}<span class="item-thumb-kind">${e(info.kind)}</span></span>
       <span class="result-copy">
         <strong>${e(item.name)}</strong>
         <span class="item-rating"><b>${e(info.highlight)}</b>${info.tags ? " · " + e(info.tags) : ""}</span>
@@ -1693,9 +1950,11 @@ function searchResults(a) {
   const action = music ? "播放所选音乐" : "开始导航";
   const sayChoice = items.length > 1 ? "可以说「选第二个」，再说" : "可以说";
   const hint = current ? sayChoice + (music ? "「放吧」" : "「开始导航」") : "可语音调整条件或重新搜索";
+  const previewUrl = current ? (current.image || current.cover || "") : "";
   const body = current ? `<div class="modal-body">
       <ol class="search-result-list list-col" aria-label="${e(label)}候选">${rows}</ol>
       <section class="preview-card cover-${active % 4}" aria-label="当前预览">
+        ${previewUrl ? `<img class="preview-bg" src="${e(previewUrl)}" alt="" onerror="this.remove()">` : ""}
         <div class="preview-content">
           <span class="preview-badge">${a.tool === current ? "已选" : "推荐"} · 第 ${active + 1} 项</span>
           <h3 class="preview-title" aria-live="polite">${e(current.name)}</h3>
@@ -1848,6 +2107,355 @@ function drawMap() {
   }
 }
 
+const ALBUM_REDRAW_PRESETS = [
+  { label: "宋干节水彩明信片", command: "把这张变成宋干节水彩明信片风格，加上温暖阳光和清新节日氛围" },
+  { label: "清迈电影感暖光", command: "把这张做成清迈电影海报质感，加上温暖兰纳灯笼柔光" },
+  { label: "泰式手绘插画风", command: "把这张改成可爱治愈的泰式手绘插画风格，色彩柔和明亮" },
+  { label: "复古兰纳胶片风", command: "把这张重绘成复古清迈胶片摄影风格，柔和暖色调和细腻光影" },
+];
+const ALBUM_BEAUTIFY_RE = /(?:美化|重绘|修图|P图|p图|修一下|画风|风格|水彩|油画|动漫|漫画|插画|明信片|电影感|电影海报|海报风|复古|胶片风|赛博|二次元|梦幻|氛围感|换个背景|加点.{0,6}光|加.{0,6}灯笼|(?:变成|改成|换成|做成|调成).{1,12}(?:风|风格|质感|画风|感)|ai\s*(?:修|美化|重绘))/i;
+const ALBUM_CONFIRM_RE = /^(?:好[的啊呀吧]?|行[啊呀]?|可以[啊呀]?|对[啊呀]?|嗯[嗯啊]?|确认(?:开始|重绘)?|开始(?:重绘)?|重绘吧|就这样|没问题|来吧|可以开始)$/;
+const ALBUM_CANCEL_RE = /^(?:取消|算了|不用了?|不要了?|不重绘了?|先不要|停|放弃|关闭)$/;
+const ALBUM_ADOPT_RE = /^(?:采用(?:这版|这张)?|就用这(?:张|版|个)|保存这版|换上(?:这版)?|挺好的?|不错|满意|确认采用)$/;
+const ALBUM_COMPARE_RE = /(?:对比原图|看看原图|看原图|切回原图|对比一下|看效果)/;
+const ALBUM_RESTORE_RE = /(?:恢复原图|还原原图|恢复原片|还原原片|不要这版|放弃这版|用回原图)/;
+
+function clearAlbumRedraw() {
+  s.albumRedraw?.controller?.abort();
+  s.albumRedraw = null;
+}
+
+function activeAlbumSlot() {
+  if (s.page !== "album" || !canPreview() || s.albumView === "saved") return null;
+  const slots = s.draft || [];
+  if (!slots.length) return null;
+  if (!slots[s.frameIndex]) s.frameIndex = 0;
+  const slot = slots[s.frameIndex];
+  const asset = slot && frameFor(slot);
+  return slot && asset ? { slot, asset, index: s.frameIndex } : null;
+}
+
+function albumAspectRatio(slot) {
+  const ratio = slot?.edit?.ratio;
+  if (ratio === "16:9" || ratio === "4:3" || ratio === "1:1") return ratio;
+  return "16:9";
+}
+
+async function compressImageToDataUri(src, maxSide = 960, quality = 0.85) {
+  const resolved = window.albumEmbedded?.[src] || src;
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = () => reject(new Error("image_load_failed"));
+    img.src = resolved;
+  });
+  const w = img.naturalWidth || img.width || 640;
+  const h = img.naturalHeight || img.height || 360;
+  const scale = Math.min(1, maxSide / Math.max(w, h));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(64, Math.round(w * scale));
+  canvas.height = Math.max(64, Math.round(h * scale));
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", quality);
+}
+
+async function requestAlbumRedrawPlan(command) {
+  const text = (command || "").trim();
+  if (!text) return;
+  if (!parked()) {
+    const msg = "行车时先专心看路哦，停车后我马上帮您用 AI 美化照片。";
+    setToast(msg);
+    say(msg);
+    return;
+  }
+  if (s.page !== "album") return;
+  if (s.albumView === "saved") {
+    const msg = "已保存成品不能直接修改，请切回「全部照片」或「本次候选」后再美化哦。";
+    setToast(msg);
+    say(msg);
+    return;
+  }
+  const current = activeAlbumSlot();
+  if (!current) {
+    setToast("请先在左侧选择一张照片。");
+    return;
+  }
+  if (!devices.speechAvailable || !s.network) {
+    const msg = !s.network ? "当前处于离线状态，连网后才能使用 MiniMax AI 风格重绘哦。"
+      : "请通过本机演示或支持语音的在线链接使用 MiniMax AI 美化。";
+    setToast(msg);
+    say(msg);
+    return;
+  }
+  clearAlbumRedraw();
+  s.browsingPhotoId = null;
+  s.photoMode = "AI 美化";
+  const controller = new AbortController();
+  const slotId = current.slot.id;
+  const aspectRatio = albumAspectRatio(current.slot);
+  s.albumRedraw = { status: "planning", slotId, command: text, controller };
+  render();
+  try {
+    const response = await devices.voiceFetch("/device/album/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: text, aspect_ratio: aspectRatio, photo_title: current.asset.title || "" }),
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(16000)]),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
+    if (!response.ok) throw new Error(body.error || "album_plan_unavailable");
+    if (body.action === "reject") {
+      s.albumRedraw = null;
+      const msg = body.confirm_reply || "不好意思，这个描述不太适合用来重绘照片哦，您可以换个温馨或节日风格试试。";
+      setToast(msg);
+      say(msg);
+      render();
+      return;
+    }
+    s.albumRedraw = {
+      status: "confirm",
+      slotId,
+      command: text,
+      keywords: body.keywords || [],
+      prompt: body.redraw_prompt,
+      aspectRatio: body.aspect_ratio || aspectRatio,
+      confirmReply: body.confirm_reply,
+    };
+    event("album_redraw_planned", { purpose: "album", payload: { keyword_count: (body.keywords || []).length, aspect_ratio: s.albumRedraw.aspectRatio } });
+    setToast(body.confirm_reply);
+    say(body.confirm_reply);
+    render();
+  } catch (err) {
+    if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
+    const msg = err.message === "speech_not_configured" ? "请先配置 MiniMax API Key 再使用 AI 美化。"
+      : err.message === "speech_balance" ? "MiniMax 账户额度不足，暂时无法规划重绘。"
+      : "暂时没能解析这次美化需求，可以再说一遍或点快捷风格试试。";
+    s.albumRedraw = { status: "error", slotId, message: msg, command: text };
+    setToast(msg);
+    render();
+  }
+}
+
+async function confirmAlbumRedraw() {
+  const pending = s.albumRedraw;
+  if (!pending || !["confirm", "error"].includes(pending.status) || !pending.prompt) return;
+  if (!parked()) {
+    setToast("请驻车后再开始 AI 风格重绘。");
+    return;
+  }
+  const current = activeAlbumSlot();
+  if (!current || current.slot.id !== pending.slotId) {
+    clearAlbumRedraw();
+    render();
+    return;
+  }
+  const controller = new AbortController();
+  const { slotId, keywords, prompt, aspectRatio, command } = pending;
+  s.albumRedraw = { status: "generating", slotId, command, keywords, prompt, aspectRatio, controller };
+  const waitMsg = "好的，正在用 MiniMax AI 为您重绘这张照片，大约需要十几到二十几秒，请稍候哦。";
+  setToast(waitMsg);
+  say(waitMsg);
+  render();
+  try {
+    const rawAsset = photoAsset(slotId) || current.asset;
+    const imageFile = await compressImageToDataUri(rawAsset.image, 960, 0.85);
+    if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
+    const response = await devices.voiceFetch("/device/album/redraw", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, image_file: imageFile, aspect_ratio: aspectRatio }),
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
+    if (!response.ok || !body.image) throw new Error(body.error || "redraw_unavailable");
+    let finalImage = body.image;
+    try { finalImage = await compressImageToDataUri(body.image, 960, 0.84); } catch { /* keep raw data URI */ }
+    if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
+    s.albumRedraw = { status: "preview", slotId, command, keywords, prompt, aspectRatio, image: finalImage, showOriginal: false };
+    event("album_redraw_generated", { purpose: "album", payload: { model: body.model || "image-01", keyword_count: (keywords || []).length } });
+    const doneMsg = "AI 风格重绘好啦！您可以点「对比原图」看看，满意的话说「采用」或点击按钮就能换上哦。";
+    setToast(doneMsg);
+    say(doneMsg);
+    render();
+  } catch (err) {
+    if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
+    const msg = err.message === "speech_balance" ? "MiniMax 图像生成额度不足，原图已保留。"
+      : err.message === "speech_auth" ? "MiniMax 密钥未开通图像生成权限或无效，原图已保留。"
+      : err.message === "speech_timeout" ? "云端重绘超时，可以点击重试。"
+      : "AI 风格重绘暂不可用，原图已保留，可以重试。";
+    s.albumRedraw = { status: "error", slotId, command, keywords, prompt, aspectRatio, message: msg };
+    setToast(msg);
+    say(msg);
+    render();
+  }
+}
+
+function adoptAlbumRedraw() {
+  const pending = s.albumRedraw;
+  if (!pending || pending.status !== "preview" || !pending.image) return;
+  const current = activeAlbumSlot();
+  if (!current || current.slot.id !== pending.slotId) { clearAlbumRedraw(); render(); return; }
+  current.slot.aiImage = pending.image;
+  current.slot.aiKeywords = pending.keywords || [];
+  s.albumSelectionTouched = true;
+  s.albumOutput = "";
+  s.albumError = "";
+  clearAlbumRedraw();
+  event("album_redraw_adopted", { purpose: "album", payload: { keyword_count: current.slot.aiKeywords.length } });
+  const msg = "好的，已为您采用这版 AI 美化照片啦！原图随时可以一键恢复。";
+  setToast(msg);
+  say(msg);
+  render();
+}
+
+function restoreAlbumOriginal() {
+  const current = activeAlbumSlot();
+  if (!current || !current.slot.aiImage) return;
+  delete current.slot.aiImage;
+  delete current.slot.aiKeywords;
+  s.albumOutput = "";
+  s.albumError = "";
+  clearAlbumRedraw();
+  event("album_redraw_restored", { purpose: "album" });
+  const msg = "已为您恢复原图。";
+  setToast(msg);
+  say(msg);
+  render();
+}
+
+function aiBeautifyPanel(slot, asset) {
+  const r = s.albumRedraw && s.albumRedraw.slotId === slot?.id ? s.albumRedraw : null;
+  const presets = `<div class="ai-preset-grid">${ALBUM_REDRAW_PRESETS.map(item =>
+    `<button type="button" class="ai-preset-btn" data-action="ai-redraw-preset" data-value="${e(item.command)}"${r?.status === "planning" || r?.status === "generating" ? " disabled" : ""}>${icon("sparkle")}<span>${e(item.label)}</span></button>`
+  ).join("")}</div>`;
+
+  let stateCard = "";
+  if (r?.status === "planning") {
+    stateCard = `<div class="ai-state-card">
+      <strong>正在提炼修改关键词…</strong>
+      <p>「${e(r.command)}」</p>
+      <div class="actions">${button("取消", "ai-redraw-cancel", { cls: "quiet small" })}</div>
+    </div>`;
+  } else if (r?.status === "confirm") {
+    stateCard = `<div class="ai-state-card confirm">
+      <strong>请确认本次重绘关键词</strong>
+      <div class="ai-keyword-list">${r.keywords.map(kw => `<span class="ai-keyword-chip">${e(kw)}</span>`).join("")}</div>
+      <p>直接说「确认」或点击下方按钮即可调用 MiniMax AI 开始风格重绘。</p>
+      <div class="actions">
+        ${button("确认开始重绘", "ai-redraw-confirm", { cls: "primary small", symbol: "sparkle" })}
+        ${button("取消", "ai-redraw-cancel", { cls: "quiet small" })}
+      </div>
+    </div>`;
+  } else if (r?.status === "generating") {
+    stateCard = `<div class="ai-state-card generating">
+      <strong>MiniMax AI 风格重绘中…</strong>
+      <div class="ai-keyword-list">${(r.keywords || []).map(kw => `<span class="ai-keyword-chip">${e(kw)}</span>`).join("")}</div>
+      <p>通常需要 15–30 秒，完成后可先对比原图再决定是否采用。</p>
+      <div class="actions">${button("取消重绘", "ai-redraw-cancel", { cls: "quiet small" })}</div>
+    </div>`;
+  } else if (r?.status === "preview") {
+    stateCard = `<div class="ai-state-card preview">
+      <strong>AI 重绘已完成</strong>
+      <div class="ai-keyword-list">${(r.keywords || []).map(kw => `<span class="ai-keyword-chip">${e(kw)}</span>`).join("")}</div>
+      <div class="actions">
+        ${button(r.showOriginal ? "查看 AI 效果" : "对比原图", "ai-redraw-compare", { cls: "quiet small" })}
+        ${button("采用这版", "ai-redraw-adopt", { cls: "primary small", symbol: "check" })}
+        ${button("放弃", "ai-redraw-cancel", { cls: "quiet small" })}
+      </div>
+    </div>`;
+  } else if (r?.status === "error") {
+    stateCard = `<div class="ai-state-card error">
+      <strong>未能完成 AI 重绘</strong>
+      <p>${e(r.message)}</p>
+      <div class="actions">
+        ${r.prompt ? button("重试重绘", "ai-redraw-confirm", { cls: "primary small" }) : button("重新解析", "ai-redraw-preset", { value: r.command || "", cls: "primary small" })}
+        ${button("关闭", "ai-redraw-cancel", { cls: "quiet small" })}
+      </div>
+    </div>`;
+  } else if (slot?.aiImage) {
+    stateCard = `<div class="ai-state-card adopted">
+      <strong>已采用 AI 风格重绘</strong>
+      ${slot.aiKeywords?.length ? `<div class="ai-keyword-list">${slot.aiKeywords.map(kw => `<span class="ai-keyword-chip">${e(kw)}</span>`).join("")}</div>` : ""}
+      <div class="actions">${button("恢复原图", "ai-redraw-restore", { cls: "quiet small" })}</div>
+    </div>`;
+  }
+
+  return `<div class="ai-beautify-panel">
+    <div class="ai-voice-hint">
+      <p>直接说出想要的风格（例如「变成宋干节水彩明信片风」），EVA 会先复述修改关键词，您确认后再调用 MiniMax 重绘。</p>
+      ${button("语音说风格", "ai-redraw-voice", { cls: "quiet small", symbol: "mic" })}
+    </div>
+    ${stateCard}
+    <h3 class="section-head">快捷风格重绘</h3>
+    ${presets}
+    <p class="ai-panel-note">风格重绘适合单人/氛围创意，原图始终保留可一键恢复。</p>
+  </div>`;
+}
+
+async function handleAlbumVoice(text, phrase) {
+  if (s.page !== "album") return false;
+  const r = s.albumRedraw;
+  if (r?.status === "confirm") {
+    if (ALBUM_CONFIRM_RE.test(phrase)) {
+      await confirmAlbumRedraw();
+      return true;
+    }
+    if (ALBUM_CANCEL_RE.test(phrase)) {
+      clearAlbumRedraw();
+      const msg = "好的，已取消本次重绘，保留您的原图哦。";
+      setToast(msg);
+      say(msg);
+      render();
+      return true;
+    }
+    if (ALBUM_BEAUTIFY_RE.test(text)) {
+      await requestAlbumRedrawPlan(text);
+      return true;
+    }
+  }
+  if (r?.status === "preview") {
+    if (ALBUM_ADOPT_RE.test(phrase)) {
+      adoptAlbumRedraw();
+      return true;
+    }
+    if (ALBUM_COMPARE_RE.test(phrase)) {
+      r.showOriginal = !r.showOriginal;
+      render();
+      return true;
+    }
+    if (ALBUM_RESTORE_RE.test(phrase) || ALBUM_CANCEL_RE.test(phrase)) {
+      clearAlbumRedraw();
+      const msg = "好的，已放弃这版，保留原图。";
+      setToast(msg);
+      say(msg);
+      render();
+      return true;
+    }
+  }
+  if (r?.status === "generating" && ALBUM_CANCEL_RE.test(phrase)) {
+    clearAlbumRedraw();
+    const msg = "好的，已取消本次重绘。";
+    setToast(msg);
+    say(msg);
+    render();
+    return true;
+  }
+  const current = activeAlbumSlot();
+  if (current?.slot.aiImage && ALBUM_RESTORE_RE.test(phrase)) {
+    restoreAlbumOriginal();
+    return true;
+  }
+  if (ALBUM_BEAUTIFY_RE.test(text)) {
+    await requestAlbumRedrawPlan(text);
+    return true;
+  }
+  return false;
+}
+
 function albumPage() {
   const saved = canBrowseAlbum() && s.albumView === "saved" && s.saved;
   const slots = saved ? saved.slots : canUseAlbumDraft() ? s.draft || [] : [];
@@ -1884,20 +2492,35 @@ function albumPage() {
   const controls = !saved && !browsing && asset && !collage;
   const toolbar = controls ? `<div class="tool-group">${Object.keys(ratios).map(r=>tab(r,"crop",(edit.ratio||"原图")===r,"ratio-btn")).join("")}</div>
     <div class="tool-group">${tab("网格","grid",s.grid,"ratio-btn")}${tab("还原","restore",false,"tool-btn")}</div>` : `<strong>${collage ? "家庭四格" : saved ? "已保存照片" : browsing ? "照片预览" : "请从左侧加入照片"}</strong>`;
+  const redraw = s.albumRedraw && s.albumRedraw.slotId === slot?.id ? s.albumRedraw : null;
+  const rawOriginal = slot && photoAsset(slot.id);
+  const displaySrc = redraw?.status === "preview"
+    ? (redraw.showOriginal ? (rawOriginal?.image || asset?.image) : redraw.image)
+    : asset?.image;
+  const previewBadge = redraw?.status === "preview"
+    ? `<span class="ai-preview-badge">${redraw.showOriginal ? "原图对比" : "AI 重绘预览"}</span>`
+    : slot?.aiImage && !saved ? `<span class="ai-preview-badge adopted">已应用 AI 美化</span>` : "";
+  const generatingOverlay = redraw?.status === "generating"
+    ? `<div class="ai-generating-overlay"><div class="ai-spinner" aria-hidden="true"></div><strong>MiniMax AI 风格重绘中…</strong><span>${(redraw.keywords || []).map(k => "「" + e(k) + "」").join("")}</span></div>` : "";
   const preview = collage ? `<div class="collage-output"><img src="${e(output)}" alt="宋干节家庭四格成片"></div>` : asset ? `<div class="photo-surface">
-    <img id="album-photo" src="${e(asset.image)}" data-crop-ratio="${cropRatio(edit) || ""}" style="filter:${e(photoFilter(edit))}" alt="${e(asset.title)}">
+    <img id="album-photo" src="${e(displaySrc)}" data-crop-ratio="${cropRatio(edit) || ""}" style="filter:${e(photoFilter(edit))}" alt="${e(asset.title)}">
+    ${previewBadge}${generatingOverlay}
     ${controls && s.grid?'<div class="crop-grid"><i class="corner c-tl"></i><i class="corner c-tr"></i><i class="corner c-bl"></i><i class="corner c-br"></i></div>':""}
     <div class="photo-watermark"><div class="wm-left"><span class="wm-loc">${e(slot.caption || asset.title)}</span><span class="wm-meta">${e(asset.time)} · ${stageNames[asset.stage]}</span></div><div class="wm-brand">${e(data.festival.title)}</div></div></div>` : "";
   const filters = asset && !saved && mode==="调色" ? `<h3 class="section-head">照片滤镜</h3><div class="filter-grid">
     ${Object.keys(looks).map(name=>`<button class="filter-card ${(edit.look||"原片")===name?"active":""}" data-action="look" data-value="${name}"><img src="${e(asset.image)}" style="filter:${photoFilter({look:name})}" alt=""><span class="filter-name">${name}</span></button>`).join("")}</div>
     <h3 class="section-head">精细调整</h3><div class="sliders-box">${Object.entries({light:"亮度",contrast:"对比度",color:"饱和度"}).map(([key,label])=>`<label class="slider-row"><span>${label}</span><span class="slider-bound">−50</span><input type="range" aria-label="${label}" data-adjust="${key}" min="-50" max="50" value="${edit[key]||0}"><span class="slider-bound">50</span><output class="slider-val">${edit[key]||0}</output></label>`).join("")}</div>` : "";
+  const rightContent = filters
+    || (controls && mode === "AI 美化" ? aiBeautifyPanel(slot, asset)
+    : controls && mode === "配文与换图" ? frameEditor(slot)
+    : `<p>${collage ? "四格已生成" : e(slot?.caption || asset?.title || "还没有选择照片")}</p>`);
   return header + `<div class="workbench" ${s.albumExporting?"inert":""}>
     <aside class="glass-panel left-panel"><h2 class="panel-title">${saved?"已保存":"高光候选"} · ${ids.length} 张</h2><div class="thumb-list">${thumbs}</div>
     <div class="panel-title">${saved?"共":"已选"} ${slots.length} / 4</div></aside>
     <section class="center-col"><div class="canvas-toolbar">${toolbar}</div><div class="canvas-frame">${preview}</div>
     <div class="film">${slots.map((item,i)=>`<button data-action="edit-frame" data-value="${i}" class="sub-btn" aria-pressed="${!collage&&item===slot}">${i+1}　${e(frameFor(item)?.title)}</button>`).join("")}</div></section>
-    <aside class="glass-panel right-panel"><div class="mode-tabs">${[...(saved || browsing ? ["照片"] : ["调色","配文与换图"]),...(output ? ["四格"] : [])].map(m=>tab(m,"photo-mode",mode===m,"mode-tab")).join("")}</div>
-      ${filters || (controls && mode==="配文与换图"?frameEditor(slot):`<p>${collage?"四格已生成":e(slot?.caption || asset?.title || "还没有选择照片")}</p>`)}
+    <aside class="glass-panel right-panel"><div class="mode-tabs">${[...(saved || browsing ? ["照片"] : ["调色","AI 美化","配文与换图"]),...(output ? ["四格"] : [])].map(m=>tab(m,"photo-mode",mode===m,"mode-tab")).join("")}</div>
+      ${rightContent}
       <div class="album-primary">${s.albumError&&!saved?`<p role="alert" class="warning">${e(s.albumError)}</p>`:""}
       ${output?`<a class="button quiet" download="宋干节家庭四格.jpg" href="${e(output)}">下载四格</a>`:""}
       ${saved?button("删除成品","request-delete",{cls:"danger"}):
@@ -1995,10 +2618,19 @@ function serviceLayer() {
 function dialogueQuestionAnswer(pending, phrase, command) {
   if (command?.action === "reject" || /^(?:都不要|都不用|不换|不用换|先不换|不用听|不听|先不听|不想听|先别放|保持安静)(?:了|吧|音乐)?$/.test(phrase)) return "decline";
   if (pending.kind === "options") {
+    const opts = pending.options || [];
     const option = phrase.replace(/^(?:好[啊呀的]?|那就|那|还是|我想|我要|我先|想|就|先|要)/, "").replace(/(?:吧|啊)$/, "");
-    if (/^(?:第[一1](?:个|项)|听(?:点|首|一首)?(?:欢快|热闹|轻松|安静|舒缓)?(?:的)?(?:音乐|歌|歌曲)?|放|来一首|来点(?:热闹|欢快|轻松)的)$/.test(option)) return "music";
-    if (/^(?:第[二2](?:个|项)|(?:去|找|看看).{0,12}(?:地方|场所|活动|好玩|逛逛))$/.test(option)) return "activity";
-    if (/^(?:都行|都可以|都想|随便)$/.test(phrase)) return "accept";
+    if (/^第[一1](?:个|项)$/.test(option) && opts[0]) return opts[0].value;
+    if (/^第[二2](?:个|项)$/.test(option) && opts[1]) return opts[1].value;
+    const byLabel = opts.find(o => o.label && (option.includes(o.label) || o.label.includes(option)) && option.length >= 2);
+    if (byLabel) return byLabel.value;
+    if (opts.some(o => o.value === "music") && /^(?:听(?:点|首|一首)?(?:欢快|热闹|轻松|安静|舒缓)?(?:的)?(?:音乐|歌|歌曲)?|放|来一首|来点(?:热闹|欢快|轻松)的)$/.test(option)) return "music";
+    if (opts.some(o => o.value === "activity") && /^(?:(?:去|找|看看).{0,12}(?:地方|场所|活动|好玩|逛逛))$/.test(option)) return "activity";
+    if (opts.some(o => o.value === "restaurant") && /(?:吃|餐厅|饭店|热汤|热饮|吃的)/.test(option)) return "restaurant";
+    if (opts.some(o => o.value === "vehicle_control") && /(?:空调|温度|调高|调低|暖一点|凉一点|音量)/.test(option)) return "vehicle_control";
+    if (opts.some(o => o.value === "reroute") && /(?:绕|换条路|改道|备选路线)/.test(option)) return "reroute";
+    if (opts.some(o => o.value === "traffic") && /(?:路况|堵不堵|查堵)/.test(option)) return "traffic";
+    if (/^(?:都行|都可以|都想|随便)$/.test(phrase)) return opts[0]?.value || "accept";
   }
   if (/^(?:是|是的|对|对的|没错|好|好啊|好呀|好的|好吧|行|可以|可以啊|确认|就按这个)$/.test(phrase)) return "accept";
   if (pending.kind === "offer") {
@@ -2057,8 +2689,10 @@ async function handleVoice(original, info = {}) {
     (CabinDialogue.directedConfirm(phrase) || spokenSearchChoice(phrase, s.advice.search.candidates))));
   const culture = cultureEntry(text);
   const validCultureInterruption = culture && canInterruptPlayback;
+  const albumRedrawPending = s.page === "album" && Boolean(s.albumRedraw && ["confirm", "preview", "generating"].includes(s.albumRedraw.status));
+  const validAlbumInterruption = info.interrupted && albumRedrawPending;
   if (info.overlappedPlayback && !validQuestionInterruption && !validFestivalInterruption &&
-      !validNamedInterruption && !validCultureInterruption) return;
+      !validNamedInterruption && !validCultureInterruption && !validAlbumInterruption) return;
   if (snapshot?.modal === "festival" && s.modal !== "festival") return;
   if ((nameCall || namedFollowup) && (!audioSafe() || document.hidden)) return;
   if (nameCall || namedFollowup) s.nameAttentionUntil = 0;
@@ -2068,6 +2702,7 @@ async function handleVoice(original, info = {}) {
     say(data.assistant.acknowledgement);
     return;
   }
+  if (s.page === "album" && await handleAlbumVoice(text, phrase)) return;
   if (festivalAction) {
     if (festivalAction.control === "close") dismissGreeting();
     else if (festivalAction.control === "replay") say(data.festival.welcomeMessage);
@@ -2088,7 +2723,7 @@ async function handleVoice(original, info = {}) {
   }
   const activeAdvice = s.advice;
   const addressed = Boolean(nameCall) || namedFollowup || info.addressed === true || explicitVoice ||
-    /^(?:你好(?:车机|助手)?|车内助手|车机|助手|请|帮我|给我|你觉得|能(?:不能)?帮我|可以帮我)/.test(text);
+    /^(?:你好(?:车机|助手)?|车内助手|车机|助手|请|帮我|给我|你觉得|能(?:不能)?帮我|可以帮我)|(?:明天|后天|下周)(?:请|帮我|给我)/.test(text);
   const command = data.voiceCommands.find(item => item.pattern.test(phrase));
   const directedService = addressed || /^(?:推荐|搜|找一家|找一首|导航(?:到|去)|播放|查一下|查下|查询|切换)/.test(text);
   const isTagSearch = data.catalog.restaurantRequest(text);
@@ -2112,13 +2747,28 @@ async function handleVoice(original, info = {}) {
   }
   if (addressed && !cabinCues.nonCurrent && CabinDialogue.unsupported(text)) {
     clearCabinDialogue();
+    s.activeScene = "boundary";
     if (enabled("help")) collectCabinTurn(text, { ...info, addressed });
     else {
-      const message = "这个请求暂时超出车机的服务范围。";
+      const kind = CabinDialogue.unsupported(text);
+      const message = kind === "hardware"
+        ? "不好意思，车窗和座椅暂时还不能语音控制哦。空调温度和媒体音量我可以随时帮您调。"
+        : "不好意思，这项暂时还超出我的服务范围。路线、餐厅、活动、音乐或者调温度音量，我都可以帮您处理哦。";
       if (parked()) setToast(message);
       say(message);
     }
     return;
+  }
+  if (addressed && !cabinCues.nonCurrent && !info.overlappedPlayback) {
+    const directControl = CabinDialogue.vehicleControl(phrase);
+    if (directControl) {
+      clearCabinDialogue();
+      const outcome = applyVehicleControl(directControl);
+      setToast(outcome.message);
+      say(outcome.message);
+      render();
+      return;
+    }
   }
   if (["music", "activity"].includes(command?.caseId) &&
       (cabinCues.excluded || /不想听|不想去|不要推荐|别推荐|不用推荐|不想玩|不想放/.test(phrase))) return;
@@ -2167,7 +2817,12 @@ async function handleVoice(original, info = {}) {
   } else if (CabinDialogue.directedConfirm(phrase) && !activeAdvice && !directedService) {
     return;
   }
-  if (!audioSafe()) return;
+  if (!audioSafe()) {
+    if (s.priority === "navigation" && !directedService && enabled("help") && !info.overlappedPlayback) {
+      collectCabinTurn(text, info);
+    }
+    return;
+  }
   const resultChoice = activeAdvice?.search && !activeAdvice.outcome && spokenSearchChoice(phrase, activeAdvice.search.candidates);
   if (resultChoice) {
     if (resultChoice.target) selectSearchResult(resultChoice.target, snapshot);
@@ -2292,6 +2947,35 @@ function refreshDevices() {
       : devices.status.mic === "请允许浏览器访问" ? "请允许浏览器访问麦克风"
       : "点助手头像启用语音，可直接说出上面的问句";
   }
+  const pipVideo = document.querySelector("#cabin-camera-preview");
+  const pipLive = Boolean(enabled("album") && s.source === "live" && devices.cameraReady);
+  if (pipVideo) {
+    devices.mountPreview(pipVideo);
+    pipVideo.hidden = !pipLive;
+  }
+  const pipEmpty = document.querySelector("#cabin-pip-empty");
+  if (pipEmpty) {
+    pipEmpty.hidden = pipLive;
+    const textEl = pipEmpty.querySelector("p");
+    if (textEl) {
+      textEl.textContent = !enabled("album") ? "家庭相册取材已暂停"
+        : s.source !== "live" ? "当前为预置素材模式"
+        : devices.status.camera === "请允许浏览器访问" ? "请在浏览器允许摄像头权限"
+        : devices.status.camera === "浏览器权限未开启" ? "浏览器未开启摄像头权限"
+        : devices.status.camera === "未找到设备" ? "未检测到摄像头设备"
+        : "正在连接车内摄像头…";
+    }
+  }
+  const pipDot = document.querySelector("#cabin-pip-dot");
+  if (pipDot) pipDot.classList.toggle("live", pipLive);
+  const pipGesture = document.querySelector("#cabin-pip-gesture");
+  if (pipGesture) {
+    pipGesture.hidden = !pipLive;
+    pipGesture.textContent = devices.gestureStatus === "识别剪刀手和点赞" ? "剪刀手 / 点赞可自动拍"
+      : devices.gestureStatus || "车内画面已连接";
+  }
+  const pipShutter = document.querySelector("#cabin-pip-shutter");
+  if (pipShutter) pipShutter.disabled = !pipLive || s.takingPhoto || s.vehicle === "unknown";
   refreshTranscript();
 }
 
@@ -2418,6 +3102,71 @@ function activeModal() {
   return "";
 }
 
+function cabinCameraPip(choosing) {
+  if (choosing || (s.modal && s.modal !== "festival") || s.vehicle === "unknown") return "";
+  const liveReady = Boolean(enabled("album") && s.source === "live" && devices.cameraReady);
+  const count = s.liveFrames.size;
+  const open = s.cameraPipOpen && s.page !== "album";
+  if (!open) {
+    return `<div class="cabin-camera-pip collapsed" aria-label="车内拍照悬浮入口">
+      <button type="button" class="cabin-pip-pill" data-action="toggle-camera-pip" aria-label="展开车内实时画面">
+        <span id="cabin-pip-dot" class="pip-dot${liveReady ? " live" : ""}"></span>
+        ${icon("camera")}<span>车内拍照${count ? ` · ${count}` : ""}</span>
+      </button>
+    </div>`;
+  }
+  const emptyAction = !enabled("album")
+    ? button("开启相册", "purpose-change", { value: "album:on", cls: "primary small" })
+    : s.source !== "live"
+      ? ""
+      : button("连接相机", "connect-live", { cls: "quiet small" });
+  const albumBtn = !acceptance || canBrowseAlbum()
+    ? button(count ? `相册 (${count})` : "相册", "page", { value: "album", cls: "quiet small", symbol: "album" })
+    : "";
+  return `<aside class="cabin-camera-pip" aria-label="车内实时拍照悬浮窗">
+    <div class="cabin-pip-head">
+      <div class="cabin-pip-title">
+        <span id="cabin-pip-dot" class="pip-dot${liveReady ? " live" : ""}"></span>
+        <strong>车内实时画面</strong>
+      </div>
+      <button type="button" class="cabin-pip-close" data-action="toggle-camera-pip" aria-label="收起车内画面" title="收起">${icon("minimize")}</button>
+    </div>
+    <div class="cabin-pip-stage">
+      <video id="cabin-camera-preview" class="cabin-pip-video" muted autoplay playsinline${liveReady ? "" : " hidden"}></video>
+      <div id="cabin-pip-empty" class="cabin-pip-empty"${liveReady ? " hidden" : ""}>
+        ${icon("camera")}
+        <p></p>
+        ${emptyAction}
+      </div>
+      <span id="cabin-pip-gesture" class="cabin-pip-badge"${liveReady ? "" : " hidden"}></span>
+      <div class="cabin-pip-flash${s.photoFlash ? " active" : ""}" aria-hidden="true"></div>
+    </div>
+    <div class="cabin-pip-actions">
+      <button type="button" id="cabin-pip-shutter" class="button primary cabin-shutter-btn" data-action="cabin-photo"${!liveReady || s.takingPhoto ? " disabled" : ""}>
+        ${icon("camera")}<span>${s.takingPhoto ? "拍照中…" : "拍一张"}</span>
+      </button>
+      ${albumBtn}
+    </div>
+  </aside>`;
+}
+
+function photoCapturedToast(choosing) {
+  if (!s.photoToast) return "";
+  const t = s.photoToast;
+  const pipExpanded = s.cameraPipOpen && s.page !== "album" && !choosing && !(s.modal && s.modal !== "festival") && s.vehicle !== "unknown";
+  return `<aside class="photo-captured-toast${pipExpanded ? " below-pip" : ""}" role="status" aria-live="polite" aria-label="拍照成功提示">
+    <img class="photo-toast-thumb" src="${e(t.src)}" alt="刚刚拍下的照片">
+    <div class="photo-toast-body">
+      <strong><span class="photo-toast-check">${icon("check")}</span>${e(t.title)}</strong>
+      <p>${e(t.subtitle)}</p>
+    </div>
+    <div class="photo-toast-actions">
+      ${t.canView ? `<button type="button" class="button primary photo-toast-view" data-action="view-captured-photo" data-value="${e(t.id)}">查看</button>` : ""}
+      <button type="button" class="photo-toast-close" data-action="dismiss-photo-toast" aria-label="关闭拍照提示">${icon("close")}</button>
+    </div>
+  </aside>`;
+}
+
 function render() {
   const festival = s.modal === "festival";
   const firstFestival = festival && !app.querySelector(".festival-card");
@@ -2431,7 +3180,7 @@ function render() {
   const choosing = Boolean(serviceDialog && !s.featureClarification && s.advice?.search && !s.advice.outcome);
   const listOffset = choosing && app.querySelector(".search-result-list")?.scrollTop;
   startup.present({ visible: parkedHome, blocked: Boolean(lock), festival, choosing, temperature: s.cabinTemp,
-    trackName: s.track?.name, paused: player.paused });
+    trackName: s.track?.name, trackCover: s.track?.image || s.track?.cover || "", paused: player.paused });
   app.innerHTML = `<main class="cockpit state-${e(s.vehicle)}${parkedHome ? " startup-shell" : s.page === "service" ? " navigation-shell" : ""}">
     ${parkedHome ? "" : topBar()}
     <div class="assistant" id="assistant" data-state="idle">
@@ -2442,7 +3191,7 @@ function render() {
       ${parkedHome ? "" : `<div class="cockpit-view ${pageClass}" ${lock}>${page}
         ${s.page === "home" || (s.page === "service" && s.track) ? playerCard() : ""}
       </div>`}
-      ${service}${festival ? festivalPopup() : ""}${activeModal()}
+      ${service}${festival ? festivalPopup() : ""}${cabinCameraPip(choosing)}${photoCapturedToast(choosing)}${activeModal()}
     </div>
     ${parkedHome ? "" : `<div class="dock-shell" ${lock}>${cockpitDock()}</div>`}
   </main>`;
@@ -2572,6 +3321,24 @@ async function runAction(action, value, keyboard = false) {
       void devices.unlock();
       void checkSpeechConfig();
       return;
+    case "toggle-camera-pip":
+      s.cameraPipOpen = !s.cameraPipOpen;
+      if (s.cameraPipOpen && enabled("album") && s.source === "live" && !devices.cameraReady) syncDevices(true);
+      break;
+    case "cabin-photo":
+      await takeLivePhoto(true, "manual");
+      return;
+    case "dismiss-photo-toast":
+      dismissPhotoToast();
+      break;
+    case "view-captured-photo":
+      dismissPhotoToast();
+      openAlbum();
+      if (s.page === "album" && value) {
+        s.albumView = "preview";
+        s.browsingPhotoId = value;
+      }
+      break;
     case "assistant-input": startVoiceInput(); return;
     case "startup-apps": s.modal = "apps"; break;
     case "startup-audio": s.modal = "startup-audio"; break;
@@ -2597,7 +3364,7 @@ async function runAction(action, value, keyboard = false) {
       if (!say(message)) setToast(message);
       return;
     }
-    case "leave-album": s.page = s.albumReturnPage; s.frameIndex = null; s.browsingPhotoId = null; break;
+    case "leave-album": clearAlbumRedraw(); s.page = s.albumReturnPage; s.frameIndex = null; s.browsingPhotoId = null; break;
     case "open-permissions":
       if (parked()) {
         if (s.modal === "festival") stopVoice();
@@ -2708,6 +3475,7 @@ async function runAction(action, value, keyboard = false) {
       else player.pause();
       break;
     case "album-view":
+      clearAlbumRedraw();
       s.frameIndex = null;
       s.browsingPhotoId = null;
       if (value === "saved" && s.saved) s.albumView = "saved";
@@ -2726,6 +3494,7 @@ async function runAction(action, value, keyboard = false) {
     case "generate-four": await generateFour(); return;
     case "edit-frame":
       if (canBrowseAlbum()) {
+        clearAlbumRedraw();
         s.browsingPhotoId = null;
         s.frameIndex = Number(value);
         if (s.photoMode === "四格") s.photoMode = "调色";
@@ -2733,9 +3502,32 @@ async function runAction(action, value, keyboard = false) {
       break;
     case "browse-photo":
       if (s.page === "album" && canUseAlbumDraft() && s.albumView === "preview" && candidateIds().includes(value)) {
+        clearAlbumRedraw();
         s.browsingPhotoId = value;
       }
       break;
+    case "ai-redraw-voice":
+      startVoiceInput();
+      return;
+    case "ai-redraw-preset":
+      await requestAlbumRedrawPlan(value);
+      return;
+    case "ai-redraw-confirm":
+      await confirmAlbumRedraw();
+      return;
+    case "ai-redraw-cancel":
+      clearAlbumRedraw();
+      setToast("已取消本次 AI 重绘，保留原图。");
+      break;
+    case "ai-redraw-compare":
+      if (s.albumRedraw?.status === "preview") s.albumRedraw.showOriginal = !s.albumRedraw.showOriginal;
+      break;
+    case "ai-redraw-adopt":
+      adoptAlbumRedraw();
+      return;
+    case "ai-redraw-restore":
+      restoreAlbumOriginal();
+      return;
     case "album-photo":
       if (!acceptance && s.page === "album") await takeLivePhoto(true);
       return;
@@ -2893,4 +3685,92 @@ if (s.autoStartCloudSpeech && devices.speechAvailable) {
       say(data.festival.welcomeMessage);
     }
   });
+}
+if (testTools) {
+  window.__songkranTestBench = {
+    state: () => ({
+      sessionId: s.sessionId, page: s.page, modal: s.modal, vehicle: s.vehicle, stage: s.stage,
+      priority: s.priority, network: s.network, greeted: s.greeted, purpose: { ...s.purpose },
+      purposeRevision: { ...s.purposeRevision }, activeRoute: s.activeRoute, navTask: s.navTask,
+      activeScene: s.activeScene, cabinTemp: s.cabinTemp, mediaVolume: s.mediaVolume,
+      place: s.place?.target || null, placeName: s.place?.name || null, track: s.track?.target || null,
+      trackName: s.track?.name || null, routeOverview: s.routeOverview, source: s.source,
+      profile: s.profile, albumEverOpened: s.albumEverOpened, albumSavedThisTrip: s.albumSavedThisTrip,
+      albumWindow: s.albumWindow ? { ...s.albumWindow } : null,
+      draft: s.draft ? s.draft.map(slot => ({ ...slot })) : null,
+      saved: s.saved ? { ...s.saved, slots: s.saved.slots.map(slot => ({ ...slot })) } : null,
+      advice: s.advice ? {
+        id: s.advice.id, revision: s.advice.revision, origin: s.advice.origin, delivered: Boolean(s.advice.delivered),
+        outcome: s.advice.outcome, signal: s.advice.signal, pending: s.advice.pending,
+        viewDetail: s.advice.viewDetail, expiresAt: s.advice.expiresAt,
+        tool: s.advice.tool ? { type: s.advice.tool.type, status: s.advice.tool.status, target: s.advice.tool.target, name: s.advice.tool.name, reason: s.advice.tool.reason } : null,
+        candidates: s.advice.search?.candidates?.map(c => ({ target: c.target, name: c.name, type: c.type, parking: c.parking, tags: c.tags })) || null,
+        filterLabels: s.advice.search?.filterLabels || null,
+      } : null,
+      featureClarification: s.featureClarification ? {
+        kind: s.featureClarification.kind || "feature", tag: s.featureClarification.tag || null,
+        service: s.featureClarification.service || null, reference: s.featureClarification.reference || null,
+        prompt: s.featureClarification.prompt, delivered: Boolean(s.featureClarification.delivered),
+        options: s.featureClarification.options || null,
+      } : null,
+      cabinTopic: s.cabinTopic ? {
+        id: s.cabinTopic.id, revision: s.cabinTopic.revision, offered: Boolean(s.cabinTopic.offered),
+        questions: s.cabinTopic.questions, turns: s.cabinTopic.turns.map(t => ({ id: t.id, text: t.text })),
+        updatedSlots: s.cabinTopic.updatedSlots || [],
+        inference: s.cabinTopic.inference || null,
+      } : null,
+      toast: s.toast, voiceCaption: s.voiceCaption,
+      cameraPipOpen: s.cameraPipOpen,
+      photoToast: s.photoToast ? { ...s.photoToast } : null,
+      albumRedraw: s.albumRedraw ? {
+        status: s.albumRedraw.status, slotId: s.albumRedraw.slotId,
+        keywords: s.albumRedraw.keywords || [], aspectRatio: s.albumRedraw.aspectRatio || null,
+        hasImage: Boolean(s.albumRedraw.image), showOriginal: Boolean(s.albumRedraw.showOriginal),
+        message: s.albumRedraw.message || null,
+      } : null,
+      metric: metric(),
+      events: s.events.map(ev => ({ ...ev, payload: ev.payload ? { ...ev.payload } : undefined })),
+    }),
+    handleVoice: (text, info = {}) => handleVoice(text, info),
+    simulateSpeech: item => simulateSpeech(item),
+    considerNow: () => (s.cabinTopic ? considerCabinDialogue(s.cabinTopic) : Promise.resolve()),
+    confirmService: (retry = false, snapshot) => confirmService(retry, snapshot),
+    closeAdvice: action => { closeAdvice(action); render(); },
+    trackRoad: match => { trackRoad(match); render(); },
+    updatePurpose: (kind, next) => { updatePurpose(kind, next); render(); },
+    setVehicle: mode => { setVehicle(mode); render(); },
+    setPriority: p => { s.priority = p; if (!audioSafe()) { s.nameAttentionUntil = 0; stopVoice(); } render(); },
+    setNetwork: on => { s.network = Boolean(on); s.requestSequence++; render(); },
+    setFailSave: on => { s.failSave = Boolean(on); render(); },
+    setServiceProvider: p => { setServiceProvider(p); render(); },
+    setSource: (src, profile) => {
+      s.source = src;
+      if (profile) s.profile = profile;
+      s.capture.clear(); s.liveFrames.clear(); s.draft = null; s.albumEverOpened = false;
+      captureStage(); compileAlbum(); render();
+    },
+    injectSampleAssets: (customAssets, captureIds) => {
+      for (const [id, asset] of Object.entries(customAssets)) data.assets[id] = asset;
+      s.source = "sample";
+      s.capture.clear();
+      for (const id of captureIds) s.capture.add(id);
+      s.draft = null;
+      compileAlbum();
+      render();
+    },
+    setCloudReady: on => { s.cloudSpeech = Boolean(on); },
+    openAlbum: () => { openAlbum(); render(); },
+    takeLivePhoto: (manual = false, kind = "highlight") => takeLivePhoto(manual, kind),
+    runAction: (action, value = "") => runAction(action, value),
+    showGreeting: () => { const ok = showGreeting(); render(); return ok; },
+    dismissGreeting: () => { dismissGreeting(); render(); },
+    expireAdvice: () => {
+      if (s.advice) { s.advice.expiresAt = Date.now() - 1000; }
+    },
+    resolveClarification: (accepted, followup = "", choice = "") => resolveFeatureClarification(accepted, followup, choice),
+    markClarificationDelivered: () => { if (s.featureClarification) s.featureClarification.delivered = true; },
+    data,
+    devices,
+    player,
+  };
 }
