@@ -66,7 +66,7 @@ function initialState(greeted = false) {
     saved: readAlbum(), source: "live", liveFrames: new Map(), livePhoto: null,
     takingPhoto: false, liveSpeech: "", photoSequence: 0, failSave: false, albumEverOpened: false, albumSavedThisTrip: false,
     events: [], advice: null, counter: 0, seen: new Set(), toast: "", logFilter: "all",
-    currentMoment: null, track: null, voiceCaption: "", requestSequence: 0, albumView: "preview",
+    currentMoment: null, track: null, voiceCaption: "", requestSequence: 0, albumView: "preview", albumEnteredFromGallery: false,
     cabinTopic: null, cabinSequence: 0, cabinReplay: 0, featureClarification: null,
     routeGeometry: null, livePartial: "", liveListening: false, adviceTimer: null, lastHighlight: null, selectedPhotos: new Set(),
     explicitVoiceActive: false, explicitVoiceTimer: null, cloudSpeech: false, cloudState: "checking",
@@ -417,8 +417,7 @@ function addLiveCandidate(frame, stage, kind, revision) {
     s.capture.add(id);
     event("album_highlight_candidate", { purpose: "album", payload: { stage, source: kind } });
     if (acceptance && !s.albumSelectionTouched && !s.albumSavedThisTrip && !s.albumExporting && !(s.page === "album" && s.draft?.length)) s.draft = null;
-    if (!acceptance && asset.manual && s.page === "album" && !s.albumExporting) {
-      s.albumView = "preview";
+    if (!acceptance && asset.manual && s.page === "album" && s.albumView === "preview" && !s.albumExporting) {
       s.browsingPhotoId = id;
     }
     return true;
@@ -473,7 +472,7 @@ function showPhotoToast(asset, kind = "manual") {
   s.photoFlash = true;
   s.photoToast = {
     id: asset.id,
-    src: asset.src,
+    src: asset.image || asset.src || "",
     kind,
     title: kind === "gesture" ? "手势拍照成功" : "拍照成功",
     subtitle: acceptance ? "已拍下，回程驻车后可查看" : `已加入家庭相册 · 本次共 ${liveCount} 张实拍`,
@@ -1650,11 +1649,20 @@ function trackRoad(match) {
   s.voiceCaption = a.result;
 }
 
-function openAlbum() {
+function openAlbum(mode = "preview") {
   if (!canBrowseAlbum()) { setToast("驻车后可查看本次行程相册"); return; }
   if (s.page !== "album") s.albumReturnPage = s.page;
   s.page = "album";
+  clearAlbumRedraw();
   compileAlbum();
+  if (!acceptance && mode === "gallery") {
+    s.albumView = "gallery";
+    s.albumEnteredFromGallery = false;
+    s.frameIndex = null;
+    s.browsingPhotoId = null;
+    return;
+  }
+  s.albumEnteredFromGallery = false;
   if (canPreview()) {
     s.albumView = "preview";
     event("album_preview_shown", { purpose: "album", payload: { candidate_count: s.draft.length } });
@@ -1663,8 +1671,35 @@ function openAlbum() {
   }
 }
 
+function openPhotoInEditor(id, fromGallery = true) {
+  if (!canUseAlbumDraft()) return;
+  compileAlbum();
+  const ids = candidateIds();
+  if (!ids.includes(id)) return;
+  if (!s.draft) s.draft = [];
+  let idx = s.draft.findIndex(slot => slot.id === id);
+  if (idx < 0) {
+    if (s.draft.length < 4) {
+      s.draft.push(albumSlot(id));
+      idx = s.draft.length - 1;
+    } else {
+      idx = s.draft.length - 1;
+      s.draft[idx] = albumSlot(id);
+    }
+    s.selectedPhotos = new Set(s.draft.map(item => item.id));
+    s.albumSelectionTouched = true;
+    s.albumOutput = "";
+  }
+  clearAlbumRedraw();
+  s.albumView = "preview";
+  s.albumEnteredFromGallery = Boolean(fromGallery);
+  s.frameIndex = idx;
+  s.browsingPhotoId = null;
+  if (!["调色", "AI 美化", "配文与换图"].includes(s.photoMode)) s.photoMode = "调色";
+}
+
 function editSlot(index, action, value) {
-  if (!canPreview() || !s.draft[index] || s.albumExporting || s.albumView === "saved") return;
+  if (!canPreview() || !s.draft[index] || s.albumExporting || s.albumView !== "preview") return;
   const slot = s.draft[index];
   s.albumSelectionTouched = true;
   s.albumOutput = "";
@@ -1681,7 +1716,7 @@ function editSlot(index, action, value) {
 }
 
 function saveAlbum() {
-  if (!canPreview() || s.albumExporting || s.albumView === "saved" || !s.draft.every(slot=>candidateIds().includes(slot.id))) return;
+  if (!canPreview() || s.albumExporting || s.albumView !== "preview" || !s.draft.every(slot=>candidateIds().includes(slot.id))) return;
   try {
     if (s.failSave) { s.failSave = false; throw new Error("scripted_write_error"); }
     const album = { date: data.festival.localDate, trip: data.festival.trip, slots: s.draft.map(item => {
@@ -2126,7 +2161,7 @@ function clearAlbumRedraw() {
 }
 
 function activeAlbumSlot() {
-  if (s.page !== "album" || !canPreview() || s.albumView === "saved") return null;
+  if (s.page !== "album" || !canPreview() || s.albumView !== "preview") return null;
   const slots = s.draft || [];
   if (!slots.length) return null;
   if (!slots[s.frameIndex]) s.frameIndex = 0;
@@ -2171,8 +2206,10 @@ async function requestAlbumRedrawPlan(command) {
     return;
   }
   if (s.page !== "album") return;
-  if (s.albumView === "saved") {
-    const msg = "已保存成品不能直接修改，请切回「全部照片」或「本次候选」后再美化哦。";
+  if (s.albumView !== "preview") {
+    const msg = s.albumView === "gallery"
+      ? "请先点选一张照片进入编辑界面，再进行 AI 美化哦。"
+      : "已保存成品不能直接修改，请先进入编辑界面选择照片后再美化哦。";
     setToast(msg);
     say(msg);
     return;
@@ -2255,13 +2292,13 @@ async function confirmAlbumRedraw() {
   const controller = new AbortController();
   const { slotId, keywords, prompt, aspectRatio, command } = pending;
   s.albumRedraw = { status: "generating", slotId, command, keywords, prompt, aspectRatio, controller };
-  const waitMsg = "好的，正在用 MiniMax AI 为您重绘这张照片，大约需要十几到二十几秒，请稍候哦。";
+  const waitMsg = "好的，正在用 MiniMax-H3-Image 为您高清重绘这张照片，大约需要十多秒，请稍候哦。";
   setToast(waitMsg);
   say(waitMsg);
   render();
   try {
     const rawAsset = photoAsset(slotId) || current.asset;
-    const imageFile = await compressImageToDataUri(rawAsset.image, 960, 0.85);
+    const imageFile = await compressImageToDataUri(rawAsset.image, 1280, 0.90);
     if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
     const response = await devices.voiceFetch("/device/album/redraw", {
       method: "POST",
@@ -2273,10 +2310,10 @@ async function confirmAlbumRedraw() {
     if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
     if (!response.ok || !body.image) throw new Error(body.error || "redraw_unavailable");
     let finalImage = body.image;
-    try { finalImage = await compressImageToDataUri(body.image, 960, 0.84); } catch { /* keep raw data URI */ }
+    try { finalImage = await compressImageToDataUri(body.image, 1280, 0.90); } catch { /* keep raw data URI */ }
     if (controller.signal.aborted || s.albumRedraw?.controller !== controller) return;
     s.albumRedraw = { status: "preview", slotId, command, keywords, prompt, aspectRatio, image: finalImage, showOriginal: false };
-    event("album_redraw_generated", { purpose: "album", payload: { model: body.model || "image-01", keyword_count: (keywords || []).length } });
+    event("album_redraw_generated", { purpose: "album", payload: { model: body.model || "MiniMax-H3-Image", keyword_count: (keywords || []).length } });
     const doneMsg = "AI 风格重绘好啦！您可以点「对比原图」看看，满意的话说「采用」或点击按钮就能换上哦。";
     setToast(doneMsg);
     say(doneMsg);
@@ -2354,7 +2391,7 @@ function aiBeautifyPanel(slot, asset) {
     stateCard = `<div class="ai-state-card generating">
       <strong>MiniMax AI 风格重绘中…</strong>
       <div class="ai-keyword-list">${(r.keywords || []).map(kw => `<span class="ai-keyword-chip">${e(kw)}</span>`).join("")}</div>
-      <p>通常需要 15–30 秒，完成后可先对比原图再决定是否采用。</p>
+      <p>通常需要 10–15 秒，完成后可先对比原图再决定是否采用。</p>
       <div class="actions">${button("取消重绘", "ai-redraw-cancel", { cls: "quiet small" })}</div>
     </div>`;
   } else if (r?.status === "preview") {
@@ -2456,25 +2493,104 @@ async function handleAlbumVoice(text, phrase) {
   return false;
 }
 
+function albumGalleryView(header, ids, slots) {
+  const savedSlots = s.saved?.slots || [];
+  const savedHasCollage = Boolean(s.saved?.output);
+  const savedCards = [];
+  if (savedHasCollage) {
+    savedCards.push(`<button type="button" class="gallery-card collage-card" data-action="gallery-open-saved" data-value="collage" aria-label="查看已保存的四格成片">
+      <img src="${e(s.saved.output)}" alt="宋干节家庭四格成片">
+      <div class="gallery-badges"><span class="gallery-pill-group"><span class="gallery-pill saved">四格成片</span></span></div>
+      <div class="gallery-caption"><strong>家庭四格成片</strong><small>${e(s.saved.date || s.localDate)}</small></div>
+    </button>`);
+  }
+  savedSlots.forEach((slot, index) => {
+    const frame = frameFor(slot);
+    if (!frame) return;
+    savedCards.push(`<button type="button" class="gallery-card" data-action="gallery-open-saved" data-value="${index}" aria-label="查看已保存照片 ${e(frame.title)}">
+      <img src="${e(frame.image)}" style="filter:${e(photoFilter(slot.edit))}" alt="">
+      <div class="gallery-badges"><span class="gallery-pill-group"><span class="gallery-pill saved">已保存</span>${slot.aiImage ? '<span class="gallery-pill ai">AI 美化</span>' : ""}</span></div>
+      <div class="gallery-caption"><strong>${e(slot.caption || frame.title)}</strong><small>${e(frame.time)}</small></div>
+    </button>`);
+  });
+
+  const liveCount = ids.filter(id => !data.assets[id]).length;
+  const sampleCount = ids.length - liveCount;
+  const stagedCards = ids.map(id => {
+    const draftIndex = slots.findIndex(item => item.id === id);
+    const slot = draftIndex >= 0 ? slots[draftIndex] : null;
+    const frame = slot ? frameFor(slot) : photoAsset(id);
+    if (!frame) return "";
+    const isLive = !data.assets[id];
+    return `<button type="button" class="gallery-card" data-action="gallery-edit-photo" data-value="${e(id)}" aria-label="编辑${e(frame.title)}">
+      <img src="${e(frame.image)}" style="filter:${e(photoFilter(slot?.edit))}" alt="">
+      <div class="gallery-badges">
+        <span class="gallery-pill-group">
+          <span class="gallery-pill${isLive ? " live" : ""}">${isLive ? "实拍" : "示例"}</span>
+          ${slot?.aiImage ? '<span class="gallery-pill ai">AI 美化</span>' : ""}
+        </span>
+        ${draftIndex >= 0 ? `<span class="gallery-slot-num" aria-label="当前四格第 ${draftIndex + 1} 张">${draftIndex + 1}</span>` : ""}
+      </div>
+      <div class="gallery-caption">
+        <strong>${e(slot?.caption || frame.title)}</strong>
+        <span class="gallery-edit-cue">${e(frame.time)} · 点选编辑</span>
+      </div>
+    </button>`;
+  }).join("");
+
+  const savedSummary = s.saved
+    ? `${savedHasCollage ? "1 组四格成片 · " : ""}${savedSlots.length} 张已保存照片`
+    : "暂未保存相册成品";
+  const stagedSummary = liveCount && sampleCount
+    ? `共 ${ids.length} 张（实拍 ${liveCount} 张 · 示例 ${sampleCount} 张）· 点击任意照片进入编辑`
+    : `共 ${ids.length} 张 · 点击任意照片进入编辑`;
+
+  return header + `<div class="album-gallery">
+    <section class="gallery-section" aria-label="用户已保存照片">
+      <div class="gallery-section-head">
+        <div class="gallery-section-title"><h2>已保存照片</h2><span>${e(savedSummary)}</span></div>
+        <div class="gallery-section-actions">
+          ${savedHasCollage ? `<a class="button quiet small" download="宋干节家庭四格.jpg" href="${e(s.saved.output)}">下载四格</a>` : ""}
+          ${s.saved ? button("删除成品", "request-delete", { cls: "danger small" }) : ""}
+        </div>
+      </div>
+      ${savedCards.length ? `<div class="gallery-grid">${savedCards.join("")}</div>` : `<div class="gallery-empty-bar">${icon("album")}<span>暂未保存成品，点击下方系统暂存照片进入编辑，完成调色或 AI 美化后即可保存。</span></div>`}
+    </section>
+    <section class="gallery-section" aria-label="系统暂存照片">
+      <div class="gallery-section-head">
+        <div class="gallery-section-title"><h2>系统暂存照片</h2><span>${e(stagedSummary)}</span></div>
+      </div>
+      ${stagedCards ? `<div class="gallery-grid">${stagedCards}</div>` : `<div class="gallery-empty-bar">${icon("camera")}<span>暂无系统暂存照片，拍一张后会实时存入这里。</span></div>`}
+    </section>
+  </div>`;
+}
+
 function albumPage() {
+  const gallery = !acceptance && s.albumView === "gallery";
   const saved = canBrowseAlbum() && s.albumView === "saved" && s.saved;
   const slots = saved ? saved.slots : canUseAlbumDraft() ? s.draft || [] : [];
   const ids = saved ? slots.map(slot=>slot.id) : canUseAlbumDraft() ? candidateIds() : [];
   const output = saved ? saved.output : s.albumOutput;
   if (!slots[s.frameIndex]) s.frameIndex=0;
-  const browsing = !saved && ids.includes(s.browsingPhotoId);
+  const browsing = !saved && !gallery && ids.includes(s.browsingPhotoId);
   const slot = browsing ? albumSlot(s.browsingPhotoId) : slots[s.frameIndex];
   const asset = slot && frameFor(slot);
   const edit = slot?.edit || {};
-  const collage = !browsing && Boolean(output) && s.photoMode === "四格";
+  const collage = !browsing && !gallery && Boolean(output) && s.photoMode === "四格";
   const mode = collage ? "四格" : saved || browsing ? "照片" : s.photoMode === "四格" ? "调色" : s.photoMode;
   const tab = (name, action, active, cls) => `<button class="${cls} ${active?"active":""}" aria-pressed="${!!active}" data-action="${action}" data-value="${name}">${name}</button>`;
+  const backLabel = !gallery && s.albumEnteredFromGallery ? "返回相册" : "家庭相册";
+  const headerActions = gallery
+    ? `${!acceptance && enabled("album") && s.source === "live" ? button("拍一张","album-photo",{cls:"quiet"}) : ""}`
+    : `${!acceptance && enabled("album") && s.source === "live" ? button("拍一张","album-photo",{cls:"quiet"}) : ""}
+      ${!acceptance ? button("相册图库","album-view",{value:"gallery",cls:""}) : ""}
+      ${button(acceptance ? "本次候选" : "编辑工作台","album-view",{value:"preview",cls:saved?"":"active"})}
+      ${s.saved ? button("已保存","album-view",{value:"saved",cls:saved?"active":""}) : ""}`;
   const header = `<header class="app-header">
-    <button class="header-back" data-action="leave-album" aria-label="返回">${icon("back")}家庭相册</button>
+    <button class="header-back" data-action="leave-album" aria-label="${backLabel}">${icon("back")}${backLabel}</button>
     <span class="header-center">${e(saved?.trip || data.festival.trip)} · ${e(saved?.date || s.localDate)}</span>
-    <div class="actions">${!acceptance && enabled("album") && s.source === "live" ? button("拍一张","album-photo",{cls:"quiet"}) : ""}
-    ${button(acceptance ? "本次候选" : "全部照片","album-view",{value:"preview",cls:saved?"":"active"})}
-    ${s.saved ? button("已保存","album-view",{value:"saved",cls:saved?"active":""}) : ""}</div></header>`;
+    <div class="actions">${headerActions}</div></header>`;
+  if (gallery) return albumGalleryView(header, ids, slots);
   if (!ids.length) return header + `<section class="album-empty">${icon("album")}
     <h2>${s.stage==="return"?"本次没有可用照片":"回程驻车后可预览"}</h2>
     ${!enabled("album") ? button("前往授权","open-permissions",{cls:"primary"}) :
@@ -2543,7 +2659,7 @@ function fitAlbumPhoto() {
 }
 
 function adjustPhoto(key,value) {
-  if(!canPreview() || s.albumView==="saved" || s.albumExporting) return;
+  if(!canPreview() || s.albumView!=="preview" || s.albumExporting) return;
   const slot=s.draft[s.frameIndex];
   if(!slot) return;
   slot.edit=key ? {...slot.edit,[key]:value} : {};
@@ -2864,7 +2980,7 @@ async function handleVoice(original, info = {}) {
     case "interrupt": stopVoice(); break;
     case "photo": await takeLivePhoto(true); break;
     case "save": saveAlbum(); break;
-    case "album": openAlbum(); break;
+    case "album": openAlbum(acceptance ? "preview" : "gallery"); break;
     case "home": dismissGreeting(); s.page = "home"; break;
     case "festival":
       if (s.modal === "festival") say(data.festival.welcomeMessage);
@@ -3121,7 +3237,7 @@ function cabinCameraPip(choosing) {
       ? ""
       : button("连接相机", "connect-live", { cls: "quiet small" });
   const albumBtn = !acceptance || canBrowseAlbum()
-    ? button(count ? `相册 (${count})` : "相册", "page", { value: "album", cls: "quiet small", symbol: "album" })
+    ? button(count ? `相册 (${count})` : "相册", "open-album-editor", { cls: "quiet small", symbol: "album" })
     : "";
   return `<aside class="cabin-camera-pip" aria-label="车内实时拍照悬浮窗">
     <div class="cabin-pip-head">
@@ -3331,12 +3447,30 @@ async function runAction(action, value, keyboard = false) {
     case "dismiss-photo-toast":
       dismissPhotoToast();
       break;
+    case "open-album-editor":
+      openAlbum("preview");
+      break;
     case "view-captured-photo":
       dismissPhotoToast();
-      openAlbum();
-      if (s.page === "album" && value) {
-        s.albumView = "preview";
-        s.browsingPhotoId = value;
+      openAlbum("preview");
+      if (s.page === "album" && value) openPhotoInEditor(value, false);
+      break;
+    case "gallery-edit-photo":
+      if (s.page === "album" && value) openPhotoInEditor(value, true);
+      break;
+    case "gallery-open-saved":
+      if (s.page === "album" && s.saved) {
+        clearAlbumRedraw();
+        s.albumView = "saved";
+        s.albumEnteredFromGallery = true;
+        s.browsingPhotoId = null;
+        if (value === "collage" && s.saved.output) {
+          s.photoMode = "四格";
+          s.frameIndex = 0;
+        } else {
+          s.photoMode = "调色";
+          s.frameIndex = Math.max(0, Number(value) || 0);
+        }
       }
       break;
     case "assistant-input": startVoiceInput(); return;
@@ -3347,7 +3481,7 @@ async function runAction(action, value, keyboard = false) {
       return;
     case "page":
       if (s.modal === "apps") s.modal = "";
-      if (value === "album") openAlbum();
+      if (value === "album") openAlbum(acceptance ? "preview" : "gallery");
       else {
         s.page = value;
         s.routeOverview = false;
@@ -3364,7 +3498,20 @@ async function runAction(action, value, keyboard = false) {
       if (!say(message)) setToast(message);
       return;
     }
-    case "leave-album": clearAlbumRedraw(); s.page = s.albumReturnPage; s.frameIndex = null; s.browsingPhotoId = null; break;
+    case "leave-album":
+      clearAlbumRedraw();
+      if (!acceptance && s.albumEnteredFromGallery && s.albumView !== "gallery") {
+        s.albumView = "gallery";
+        s.albumEnteredFromGallery = false;
+        s.frameIndex = null;
+        s.browsingPhotoId = null;
+      } else {
+        s.page = s.albumReturnPage;
+        s.albumEnteredFromGallery = false;
+        s.frameIndex = null;
+        s.browsingPhotoId = null;
+      }
+      break;
     case "open-permissions":
       if (parked()) {
         if (s.modal === "festival") stopVoice();
@@ -3478,6 +3625,7 @@ async function runAction(action, value, keyboard = false) {
       clearAlbumRedraw();
       s.frameIndex = null;
       s.browsingPhotoId = null;
+      if (value === "gallery" && !acceptance) { s.albumView = "gallery"; s.albumEnteredFromGallery = false; }
       if (value === "saved" && s.saved) s.albumView = "saved";
       if (value === "preview") { s.albumView = "preview"; compileAlbum(); }
       break;
@@ -3546,7 +3694,7 @@ async function runAction(action, value, keyboard = false) {
       try {
         localStorage.removeItem(storageKey);
         if(localStorage.getItem(storageKey)!==null) throw new Error("delete_failed");
-        s.saved = null; s.albumView = "preview"; s.modal = "";
+        s.saved = null; s.albumView = acceptance ? "preview" : "gallery"; s.albumEnteredFromGallery = false; s.modal = "";
       } catch { setToast("车机相册未能删除"); }
       break;
     case "scenario-options": s.modal = "options"; break;
@@ -3721,6 +3869,7 @@ if (testTools) {
       } : null,
       toast: s.toast, voiceCaption: s.voiceCaption,
       cameraPipOpen: s.cameraPipOpen,
+      albumView: s.albumView,
       photoToast: s.photoToast ? { ...s.photoToast } : null,
       albumRedraw: s.albumRedraw ? {
         status: s.albumRedraw.status, slotId: s.albumRedraw.slotId,
